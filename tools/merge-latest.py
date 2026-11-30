@@ -27,14 +27,27 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 
 
+# semver：主.次.修订 + 可选预发布后缀（-rc.1 / -beta.2 等）
+_SEMVER_RE = re.compile(r'^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$')
+
+
 def parse_version(value):
-    parts = value.strip().split('.')
-    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+    """解析 semver 版本号，返回可比较元组；非法返回 None。
+
+    第 4 位用 True/False 表示正式/预发布：semver 中预发布版本低于同号正式版
+    （3.1.3-rc.1 < 3.1.3），「拒绝向低版本发布」的判断需要正确体现这一点。
+    预发布之间（rc.1 与 rc.2）按相等处理：二者是不同 tag 的同号版本，是否
+    允许重复发布由调用方的 same_release 过滤与 tag 级校验兜底。
+    """
+    m = _SEMVER_RE.match(value.strip())
+    if not m:
         return None
-    return tuple(int(p) for p in parts)
+    major, minor, patch, pre = m.groups()
+    return (int(major), int(minor), int(patch), pre is None)
 
 
 def normalize_sha256(value):
@@ -88,7 +101,7 @@ def main():
 
     version = parse_version(args.version)
     if version is None:
-        sys.exit(f'版本号格式需为 X.Y.Z，当前为 {args.version!r}')
+        sys.exit(f'版本号格式需为 semver（X.Y.Z[-后缀]，如 3.1.3-rc.1），当前为 {args.version!r}')
 
     with open(args.signature_file, encoding='utf-8') as f:
         signature = f.read().strip()
