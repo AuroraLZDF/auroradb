@@ -111,6 +111,12 @@ export const useUpdaterStore = defineStore('updater', () => {
   const packageUrl = ref('')
   /** deb 更新包期望的 SHA-256（清单未提供时为空串，下载时不校验） */
   const packageSha256 = ref('')
+  /** 当前更新版本的说明（latest.json 顶层 notes，通常为 release body） */
+  const releaseNotes = ref('')
+  /** 更新弹窗显隐：横幅「立即更新」与工具栏菜单入口共享 */
+  const showUpdateDialog = ref(false)
+  /** 用户点「稍后」记录的版本号：同版本本次会话不再弹横幅，发现新版本号时重新提醒 */
+  const dismissedVersion = ref('')
 
   const busy = computed(() => status.value !== 'idle')
 
@@ -137,10 +143,16 @@ export const useUpdaterStore = defineStore('updater', () => {
 
   let pending: Update | null = null
 
-  /** 检查是否有新版本；有更新时返回版本号，否则返回 null */
-  async function checkForUpdate(): Promise<string | null> {
+  /**
+   * 检查是否有新版本；有更新时返回版本号，否则返回 null。
+   *
+   * `silent` 用于启动后的自动检查：所有结果都不弹 toast，
+   * 发现新版本时仅驱动横幅/弹窗状态，不打扰用户。
+   */
+  async function checkForUpdate(options?: { silent?: boolean }): Promise<string | null> {
+    const silent = options?.silent === true
     if (!isTauri()) {
-      globalToast.warning(t('store.desktopOnly'))
+      if (!silent) globalToast.warning(t('store.desktopOnly'))
       return null
     }
     if (busy.value) return null
@@ -150,13 +162,15 @@ export const useUpdaterStore = defineStore('updater', () => {
       installKind.value = (await invoke<string>('get_update_install_kind')) === 'deb' ? 'deb' : 'auto'
       const update = await checkWithRetry()
       if (!update) {
-        globalToast.success(t('store.upToDate'))
+        if (!silent) globalToast.success(t('store.upToDate'))
         return null
       }
       // 重复检查时释放上一次的远端资源，避免句柄泄漏
       if (pending) await pending.close()
       pending = update
+      if (availableVersion.value !== update.version) dismissedVersion.value = ''
       availableVersion.value = update.version
+      releaseNotes.value = typeof update.body === 'string' ? update.body : ''
       packageUrl.value = ''
       packageSha256.value = ''
 
@@ -167,22 +181,33 @@ export const useUpdaterStore = defineStore('updater', () => {
         pending = null
         if (!pkg.url) {
           availableVersion.value = ''
-          globalToast.warning(t('store.debPackageMissing'))
+          if (!silent) globalToast.warning(t('store.debPackageMissing'))
           return null
         }
         packageUrl.value = pkg.url
         packageSha256.value = pkg.sha256 ?? ''
       }
 
-      globalToast.info(t('store.updateAvailable', { version: update.version }))
+      if (!silent) globalToast.info(t('store.updateAvailable', { version: update.version }))
       return update.version
     } catch (error) {
+      if (silent) return null
       const message = error instanceof Error ? error.message : String(error)
       globalToast.error(describeCheckFailure(message))
       return null
     } finally {
       status.value = 'idle'
     }
+  }
+
+  /** 启动静默检查：成功/失败/已是最新都不打扰，发现新版本仅驱动横幅与弹窗 */
+  async function autoCheckForUpdate(): Promise<void> {
+    await checkForUpdate({ silent: true })
+  }
+
+  /** 「稍后」：本次会话不再为当前已发现的版本弹横幅 */
+  function dismissUpdateBanner(): void {
+    dismissedVersion.value = availableVersion.value
   }
 
   /** 下载并安装已发现的更新；安装完成后调用方应提示重启 */
@@ -272,10 +297,15 @@ export const useUpdaterStore = defineStore('updater', () => {
     progress,
     label,
     availableVersion,
+    releaseNotes,
+    showUpdateDialog,
+    dismissedVersion,
     installKind,
     downloaded,
     totalBytes,
     checkForUpdate,
+    autoCheckForUpdate,
+    dismissUpdateBanner,
     downloadAndInstall,
   }
 })

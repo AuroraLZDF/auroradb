@@ -279,7 +279,6 @@ import { useThemeStore } from '@/stores/theme'
 import { useConnectionStore } from '@/stores/connection'
 import { useUpdaterStore } from '@/stores/updater'
 import { t, locale, toggleLocale } from '@/i18n'
-import { confirmAction } from '@/composables/useConfirm'
 import { capabilitiesOf, normalizeDriver, type DriverKind } from '@/utils/driver'
 import { Menu, Plug, FileCode, Moon, Sun, PanelRight, Terminal, RefreshCw, GitCompare, Activity, Languages, Network, HardDrive, Search, Wrench, Settings, ChevronDown, Info, History, Github, Minus, Square, Copy, X, Sparkles } from 'lucide-vue-next'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -480,26 +479,16 @@ function openRepo() {
 // 按钮上显示「切换到另一种语言」的简称，避免用户看不出可点击
 const languageLabel = computed(() => (locale.value === 'zh-CN' ? 'EN' : '中文'))
 
-// 已发现更新则直接下载安装，否则先检查；下载前由用户确认
+// 已发现更新则直接打开更新弹窗（版本说明+进度），否则先检查；
+// 下载与安装的确认统一收敛到 UpdateDialog，这里不再重复弹 confirm
 async function handleUpdateClick() {
   closeMenus()
   if (updateStore.busy) return
-  if (updateStore.availableVersion) {
-    await updateStore.downloadAndInstall()
-    return
+  if (!updateStore.availableVersion) {
+    await updateStore.checkForUpdate()
   }
-  const version = await updateStore.checkForUpdate()
-  if (
-    version &&
-    (await confirmAction({
-      message:
-        updateStore.installKind === 'deb'
-          ? t('header.updateDownloadConfirm', { version })
-          : t('header.updateConfirm', { version }),
-      confirmText: t('common.confirm'),
-    }))
-  ) {
-    await updateStore.downloadAndInstall()
+  if (updateStore.availableVersion) {
+    updateStore.showUpdateDialog = true
   }
 }
 </script>

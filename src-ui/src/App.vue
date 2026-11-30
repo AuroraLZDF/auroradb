@@ -18,6 +18,29 @@
       @open-about="showAbout = true"
     />
 
+    <!-- 更新横幅：启动静默检查发现新版本时出现；「稍后」本次会话不再提醒该版本 -->
+    <transition name="banner-slide">
+      <div v-if="updateBannerVisible" class="update-banner" role="status">
+        <span class="update-banner-text">
+          {{ t('header.updateBanner', { version: updaterStore.availableVersion }) }}
+        </span>
+        <button
+          class="update-banner-action"
+          @click="updaterStore.showUpdateDialog = true"
+        >
+          {{ t('header.updateBannerAction') }}
+        </button>
+        <button
+          class="update-banner-dismiss"
+          :title="t('header.updateLater')"
+          :aria-label="t('header.updateLater')"
+          @click="updaterStore.dismissUpdateBanner()"
+        >
+          <X :size="14" />
+        </button>
+      </div>
+    </transition>
+
     <div
       class="app-body"
       :class="{ 'sidebar-open': sidebarOpen, 'panel-open': infoPanelOpen && !isDesktop }"
@@ -131,6 +154,17 @@
     <div v-if="showAbout" class="modal-overlay" role="presentation">
       <div class="modal-content modal-about" role="dialog" aria-modal="true">
         <AboutDialog @close="showAbout = false" />
+      </div>
+    </div>
+
+    <!-- 更新弹窗：版本对比 + 更新说明 + 下载进度（自动安装后重启） -->
+    <div
+      v-if="updaterStore.showUpdateDialog && updaterStore.availableVersion"
+      class="modal-overlay"
+      role="presentation"
+    >
+      <div class="modal-content modal-update" role="dialog" aria-modal="true">
+        <UpdateDialog @close="updaterStore.showUpdateDialog = false" />
       </div>
     </div>
 
@@ -280,6 +314,8 @@ import InfoPanel from '@/components/InfoPanel.vue'
 import TableDesigner from '@/components/TableDesigner.vue'
 import DatabaseDesigner from '@/components/DatabaseDesigner.vue'
 import AboutDialog from '@/components/AboutDialog.vue'
+import UpdateDialog from '@/components/UpdateDialog.vue'
+import { useUpdaterStore } from '@/stores/updater'
 import AiSettingsDialog from '@/components/AiSettingsDialog.vue'
 import ToastNotification from '@/components/ui/Toast.vue'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
@@ -624,6 +660,18 @@ async function rerunHistory(entry: QueryHistoryEntry) {
 const showAbout = ref(false)
 // AI 助手设置（V3-2.1）
 const showAiSettings = ref(false)
+
+// 应用内更新：启动后延迟静默检查，发现新版本弹顶部横幅
+const updaterStore = useUpdaterStore()
+/** 「稍后」= 本次会话不再提醒该版本；打开更新弹窗时也隐藏横幅避免重叠 */
+const updateBannerVisible = computed(
+  () =>
+    !!updaterStore.availableVersion &&
+    updaterStore.availableVersion !== updaterStore.dismissedVersion &&
+    !updaterStore.showUpdateDialog,
+)
+
+const UPDATE_AUTO_CHECK_DELAY_MS = 3500
 
 // 功能入口：直接打开对应界面
 function handleOpenSchemaDiff() {
@@ -2057,6 +2105,11 @@ onMounted(() => {
   store.startStatusPolling()
   // .sql 文件关联双击 / 第二实例转发 / 拖拽打开
   void setupSqlFileOpeners()
+  // 启动静默检查更新：避开启动高峰，成功/失败/已是最新均不打扰，
+  // 发现新版本时仅驱动顶部横幅（该次会话的会话内去重在 store 内处理）
+  window.setTimeout(() => {
+    void updaterStore.autoCheckForUpdate()
+  }, UPDATE_AUTO_CHECK_DELAY_MS)
 })
 
 onUnmounted(() => {
@@ -2217,6 +2270,79 @@ body {
 .modal-content.modal-connection {
   max-width: 760px;
   width: 92%;
+}
+
+/* 更新弹窗：宽于默认弹窗以容纳 release notes，内部滚动 */
+.modal-content.modal-update {
+  max-width: 620px;
+  width: 92%;
+  overflow: hidden;
+}
+
+/* 更新横幅：悬浮于头部下方右侧，不挤占布局 */
+.update-banner {
+  position: fixed;
+  top: calc(var(--header-height) + var(--space-2));
+  right: var(--space-4);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--overlay);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  animation: modal-enter var(--duration-fast) var(--ease-out);
+}
+
+.update-banner-text {
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.update-banner-action {
+  border: none;
+  background: transparent;
+  color: var(--brand-500);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  cursor: pointer;
+  padding: 0 var(--space-1);
+}
+
+.update-banner-action:hover {
+  text-decoration: underline;
+}
+
+.update-banner-dismiss {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.update-banner-dismiss:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.banner-slide-enter-active,
+.banner-slide-leave-active {
+  transition: opacity var(--duration-fast) var(--ease-out),
+    transform var(--duration-fast) var(--ease-out);
+}
+
+.banner-slide-enter-from,
+.banner-slide-leave-to {
+  opacity: 0;
+  transform: translateY(-6px);
 }
 
 /* 备份还原：内容较少，使用紧凑宽度，并保证下拉列表有足够展开空间 */
