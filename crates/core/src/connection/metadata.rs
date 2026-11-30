@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// 元数据缓存 TTL：远程数据库命中率优先，本地连接按需刷新
-const METADATA_CACHE_TTL: Duration = Duration::from_secs(120);
+pub(crate) const METADATA_CACHE_TTL: Duration = Duration::from_secs(120);
 
 /// 元数据查询兜底超时：远程数据库 RTT 普遍 50-200ms，5s 已足够覆盖正常查询 + 缓冲
 const METADATA_QUERY_TIMEOUT: Duration = Duration::from_secs(5);

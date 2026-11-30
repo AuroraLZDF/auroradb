@@ -1,4 +1,4 @@
-import { ref, computed, type Ref } from 'vue'
+import { ref, computed, nextTick, type Ref } from 'vue'
 
 /**
  * 数据表格单元格编辑的自定义日期时间选择器。
@@ -69,18 +69,46 @@ export function useDateTimePicker(options: {
   }
 
   // 打开日期时间选择器
-  function openDateTimePicker(event: MouseEvent) {
+  async function openDateTimePicker(event: MouseEvent) {
     initDateTimePicker(editingValue.value || '', editingColumnType.value)
 
-    // 计算弹层位置
+    // 计算弹层位置：默认在触发按钮下方展开
     const target = event.currentTarget as HTMLElement
     const rect = target.getBoundingClientRect()
+    const MARGIN = 8
     pickerPosition.value = {
       top: `${rect.bottom + 4}px`,
       left: `${rect.left}px`
     }
 
     showDateTimePicker.value = true
+
+    // 渲染后实测弹层尺寸并做视口校正：
+    // 表格底部行打开时下方空间不足，向下展开会把 Cancel/Confirm 挤出视口，
+    // 此时优先向上翻转（上方空间更大时），放不下则贴视口底边收拢；横向越界同理
+    await nextTick()
+    const popup = document.querySelector('.datetime-picker-popup') as HTMLElement | null
+    if (!popup) return
+    const popupHeight = popup.offsetHeight
+    const popupWidth = popup.offsetWidth
+
+    const spaceBelow = window.innerHeight - rect.bottom
+    const spaceAbove = rect.top
+    let top = rect.bottom + 4
+    if (spaceBelow < popupHeight + MARGIN) {
+      if (spaceAbove > spaceBelow) {
+        top = Math.max(MARGIN, rect.top - popupHeight - 4)
+      } else {
+        top = Math.max(MARGIN, window.innerHeight - popupHeight - MARGIN)
+      }
+    }
+
+    let left = rect.left
+    if (left + popupWidth + MARGIN > window.innerWidth) {
+      left = Math.max(MARGIN, window.innerWidth - popupWidth - MARGIN)
+    }
+
+    pickerPosition.value = { top: `${top}px`, left: `${left}px` }
   }
 
   // 计算日历天数

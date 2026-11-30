@@ -87,6 +87,14 @@ impl ManagedConnection {
 /// `&str` 的 Execute 实现不携带参数（简单文本协议），与 sqlx::raw_sql 行为一致。
 const _: () = ();
 
+/// 数据浏览路径的轻量元数据：主键列 + 带精度的列类型（COLUMN_TYPE）
+#[derive(Debug, Clone)]
+pub(crate) struct BrowseTableMeta {
+    pub pk_columns: Vec<String>,
+    /// (列名, COLUMN_TYPE)，如 ("id", "int(11)") / ("payload", "json")
+    pub column_meta: Vec<(String, String)>,
+}
+
 /// 元数据缓存条目：对象树、表结构或 schema 快照
 #[derive(Clone)]
 pub(crate) enum MetadataCacheValue {
@@ -94,6 +102,8 @@ pub(crate) enum MetadataCacheValue {
     // 表结构比其它变体大得多，装箱避免整个枚举按最大变体分配
     TableStructure(Box<TableStructure>),
     SchemaSnapshot(SchemaSnapshot),
+    /// 表浏览的 PK + 列类型：数据页每次打开/翻页/筛选都要用，独立缓存避免重复查 I_S
+    BrowseMeta(Arc<BrowseTableMeta>),
 }
 
 impl ConnectionManager {

@@ -1939,18 +1939,37 @@ impl ConnectionManager {
         }
 
         // 只取池的克隆后立刻释放连接表读锁，避免分页查询期间阻塞连接管理
-        let pool = {
+        let (pool, cached_browse_meta) = {
             let connections = self.connections.read().await;
 
             let conn = connections
                 .get(connection_id)
                 .ok_or_else(|| anyhow!("连接不存在: {}", connection_id))?;
 
-            conn.pool
+            // 浏览元数据缓存：PK + 列类型按「数据库.表」区分，
+            // 命中则本次打开/翻页/筛选零元数据 RTT（远程连接每次 I_S 往返 100-300ms）
+            let browse_cache_key = format!("browse:{}:{}", database, table);
+            let cached_browse_meta =
+                conn.metadata_cache
+                    .lock()
+                    .await
+                    .get(&browse_cache_key)
+                    .and_then(|(at, value)| match value {
+                        MetadataCacheValue::BrowseMeta(meta)
+                            if at.elapsed() < super::metadata::METADATA_CACHE_TTL =>
+                        {
+                            Some(Arc::clone(meta))
+                        }
+                        _ => None,
+                    });
+
+            let pool = conn
+                .pool
                 .as_ref()
                 .ok_or_else(|| anyhow!("连接不可用: {}", connection_id))?
                 .as_mysql("浏览表数据")?
-                .clone()
+                .clone();
+            (pool, cached_browse_meta)
         };
 
         // 验证并安全包裹请求的列名（此前直接 join 拼接，未逐个校验，是注入面）
@@ -1967,38 +1986,62 @@ impl ConnectionManager {
 
         let start = Instant::now();
 
-        // 获取主键列名
-        let pk_columns: Vec<String> = run_query(
-            sqlx::query_as::<_, (String,)>(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY'
-                 ORDER BY SEQ_IN_INDEX",
-            )
-            .bind(database)
-            .bind(table)
-            .fetch_all(&pool),
-            &query_cancel,
-            &query_notify,
-        )
-        .await
-        .map(|v| v.into_iter().map(|(name,)| name).collect())
-        .unwrap_or_default();
+        // 主键列 + 列类型：缓存命中零 RTT；未命中时两个 I_S 查询并行发出（1 次 RTT）
+        // 并写入缓存——此前每次浏览都串行查两趟 INFORMATION_SCHEMA，远程连接开销显著
+        let (pk_columns, column_meta) = match cached_browse_meta {
+            Some(meta) => (meta.pk_columns.clone(), meta.column_meta.clone()),
+            None => {
+                let (pk_rows, meta_rows) = tokio::join!(
+                    run_query(
+                        sqlx::query_as::<_, (String,)>(
+                            "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS
+                             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY'
+                             ORDER BY SEQ_IN_INDEX",
+                        )
+                        .bind(database)
+                        .bind(table)
+                        .fetch_all(&pool),
+                        &query_cancel,
+                        &query_notify,
+                    ),
+                    run_query(
+                        sqlx::query_as::<_, (String, String)>(
+                            "SELECT COLUMN_NAME, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+                             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+                             ORDER BY ORDINAL_POSITION",
+                        )
+                        .bind(database)
+                        .bind(table)
+                        .fetch_all(&pool),
+                        &query_cancel,
+                        &query_notify,
+                    ),
+                );
+                // 两者均沿用原有的容错语义（失败视为空，不阻塞浏览）
+                let pk_columns: Vec<String> = pk_rows
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name,)| name)
+                    .collect();
+                let column_meta: Vec<(String, String)> = meta_rows.unwrap_or_default();
 
-        // 获取列类型（含精度信息，如 varchar(255)、decimal(10,2)、int(11)）与表内列顺序
-        let column_meta: Vec<(String, String)> = run_query(
-            sqlx::query_as::<_, (String, String)>(
-                "SELECT COLUMN_NAME, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
-                 ORDER BY ORDINAL_POSITION",
-            )
-            .bind(database)
-            .bind(table)
-            .fetch_all(&pool),
-            &query_cancel,
-            &query_notify,
-        )
-        .await
-        .unwrap_or_default();
+                // 仅在成功拿到列元数据时缓存，避免把瞬态错误钉住整个 TTL
+                if !column_meta.is_empty() {
+                    let meta = Arc::new(super::manager::BrowseTableMeta {
+                        pk_columns: pk_columns.clone(),
+                        column_meta: column_meta.clone(),
+                    });
+                    let connections = self.connections.read().await;
+                    if let Some(conn) = connections.get(connection_id) {
+                        conn.metadata_cache.lock().await.insert(
+                            format!("browse:{}:{}", database, table),
+                            (Instant::now(), MetadataCacheValue::BrowseMeta(meta)),
+                        );
+                    }
+                }
+                (pk_columns, column_meta)
+            }
+        };
         let column_types: HashMap<String, String> = column_meta.iter().cloned().collect();
 
         // 构建查询SQL
