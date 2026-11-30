@@ -165,6 +165,9 @@ jobs:
           fi
           keyfile="$(mktemp)"
           printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$keyfile"
+          # 环境变量形式的私钥会被 cargo-tauri 隐式当作 --private-key，
+          # 与下方显式 --private-key-path 互斥（clap 冲突），写入文件后解除
+          unset TAURI_SIGNING_PRIVATE_KEY
           printf 'probe' > probe.txt
           if cargo tauri signer sign -p "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
                --private-key-path "$keyfile" probe.txt > /dev/null 2>sign-error.txt; then
@@ -275,6 +278,9 @@ jobs:
           fi
           keyfile="$(mktemp)"
           printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$keyfile"
+          # 环境变量形式的私钥会被 cargo-tauri 隐式当作 --private-key，
+          # 与下方显式 --private-key-path 互斥（clap 冲突），写入文件后解除
+          unset TAURI_SIGNING_PRIVATE_KEY
           printf 'probe' > probe.txt
           if cargo tauri signer sign -p "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
                --private-key-path "$keyfile" probe.txt > /dev/null 2>sign-error.txt; then
@@ -375,6 +381,9 @@ jobs:
           fi
           keyfile="$(mktemp)"
           printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$keyfile"
+          # 环境变量形式的私钥会被 cargo-tauri 隐式当作 --private-key，
+          # 与下方显式 --private-key-path 互斥（clap 冲突），写入文件后解除
+          unset TAURI_SIGNING_PRIVATE_KEY
           printf 'probe' > probe.txt
           if cargo tauri signer sign -p "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
                --private-key-path "$keyfile" probe.txt > /dev/null 2>sign-error.txt; then
