@@ -133,11 +133,15 @@ pub async fn install_deb_package(path: String) -> Result<(), String> {
         return Err(format!("安装包不存在或已被移动: {path}"));
     }
 
-    // pkexec 会重置环境，apt-get 用绝对参数路径不依赖调用方 PATH
+    // pkexec 会重置环境，apt-get 用绝对参数路径不依赖调用方 PATH。
+    // --allow-downgrades：dpkg 版本序与 semver 相反（3.1.3-rc.2 > 3.1.3），
+    // rc → 正式版的更新在 dpkg 眼里是「降级」，不加会退出码 100 拒绝执行；
+    // 该选项只作用于本次命令（安装清单指定且已通过 SHA-256 校验的包），无全局影响
     let output = tokio::process::Command::new("pkexec")
         .arg("apt-get")
         .arg("install")
         .arg("-y")
+        .arg("--allow-downgrades")
         .arg(&package)
         .output()
         .await
