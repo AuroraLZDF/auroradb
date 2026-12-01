@@ -165,6 +165,8 @@ fn main() {
             commands::file::export_table_to_excel,
             commands::update::get_update_install_kind,
             commands::update::download_update_package,
+            commands::update::install_deb_package,
+            commands::update::reveal_update_package,
             commands::sql_file::take_pending_sql_files,
             commands::sql_file::read_sql_file,
             commands::sql_tools::format_sql,

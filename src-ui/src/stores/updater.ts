@@ -11,8 +11,8 @@ import { t } from '@/i18n'
 type UpdaterStatus = 'idle' | 'checking' | 'downloading' | 'installing'
 
 /**
- * 安装形态：`auto` 由内置更新器原地替换（AppImage），
- * `deb` 只能把 deb 安装包下载到本地后由用户手动安装。
+ * 安装形态：`auto` 由内置更新器原地替换（AppImage 及非 Linux 平台），
+ * `deb` 下载安装包后通过 pkexec + apt-get 应用内安装，失败回退系统包安装器。
  */
 type InstallKind = 'auto' | 'deb'
 
@@ -251,7 +251,7 @@ export const useUpdaterStore = defineStore('updater', () => {
     }
   }
 
-  /** deb 安装：把更新包下载到系统下载目录，提示用户手动安装 */
+  /** deb 安装：下载到下载目录 → pkexec 应用内安装 → 自动重启；失败回退唤起系统包安装器 */
   async function downloadPackage(): Promise<boolean> {
     if (!packageUrl.value) {
       globalToast.warning(t('store.checkFirst'))
@@ -265,19 +265,14 @@ export const useUpdaterStore = defineStore('updater', () => {
       downloaded.value = payload.downloaded
       totalBytes.value = payload.total
     })
+    let path = ''
     try {
-      const path = await invoke<string>('download_update_package', {
+      path = await invoke<string>('download_update_package', {
         url: packageUrl.value,
         fileName: packageFileName(packageUrl.value),
         // 清单未提供校验值时不传，Rust 侧会记录告警但不阻断
         sha256: packageSha256.value || undefined,
       })
-      globalToast.success(t('store.updatePackageDownloaded', { path }))
-      // 安装包已落盘，清空待更新状态，下次点击重新检查版本
-      availableVersion.value = ''
-      packageUrl.value = ''
-      packageSha256.value = ''
-      return true
     } catch (error) {
       globalToast.error(
         t('store.updateFailed', {
@@ -287,8 +282,33 @@ export const useUpdaterStore = defineStore('updater', () => {
       return false
     } finally {
       unlisten()
-      status.value = 'idle'
     }
+
+    // 无论安装成败，这次下载都已消费，清空待更新状态
+    availableVersion.value = ''
+    packageUrl.value = ''
+    packageSha256.value = ''
+
+    // 应用内安装：pkexec 弹系统授权框，apt-get 解析依赖并静默升级
+    status.value = 'installing'
+    try {
+      await invoke('install_deb_package', { path })
+    } catch (error) {
+      status.value = 'idle'
+      // 回退：打开安装包文件本身（Linux 上 xdg-open 会直接唤起包安装器）
+      invoke('reveal_update_package', { path }).catch(() => {})
+      globalToast.warning(
+        t('store.debInstallFallback', {
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      )
+      return false
+    }
+    // 升级已替换二进制，relaunch 从同路径启动即新版本
+    globalToast.success(t('store.updateInstalled'))
+    await relaunch().catch(() => {})
+    status.value = 'idle'
+    return true
   }
 
   return {

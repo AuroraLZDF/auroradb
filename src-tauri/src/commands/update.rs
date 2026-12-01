@@ -1,12 +1,13 @@
-//! 更新包下载
+//! 更新包下载与 deb 应用内安装
 //!
 //! Tauri 内置更新器能在 AppImage 上原地替换、在 Windows 上执行 NSIS 静默升级；
-//! deb 安装的版本无法走这条路，改为把更新包下载到系统下载目录，由用户手动安装。
+//! deb 安装的版本无法走这条路，改为下载更新包后通过 pkexec + apt-get 应用内
+//! 安装（弹出系统授权框），失败时回退为唤起系统包安装器手动完成。
 
 use futures_util::StreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
@@ -113,21 +114,64 @@ pub async fn download_update_package(
         tracing::info!(sha256 = %actual, "更新包 SHA-256 校验通过");
     }
 
-    // 打开下载目录，方便用户直接双击安装
-    open_directory(&dir);
-
     Ok(target.to_string_lossy().into_owned())
 }
 
-/// 规范化清单中的 SHA-256：去掉 `sha256:` 前缀与所有空白（含换行），统一小写
-fn normalize_sha256(raw: &str) -> String {
-    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    let lower = compact.to_ascii_lowercase();
-    lower.strip_prefix("sha256:").unwrap_or(&lower).to_string()
+/// deb 应用内安装：pkexec + apt-get 静默升级
+///
+/// deepin/Debian/Ubuntu 等桌面会话中，pkexec 会弹出系统授权框（polkit agent），
+/// 授权后 apt-get 解析依赖并完成升级，全程无需打开文件管理器或包安装器。
+/// 失败（依赖缺失、用户取消授权等）时返回错误尾部，由前端回退到手动安装。
+#[tauri::command]
+pub async fn install_deb_package(path: String) -> Result<(), String> {
+    let package = PathBuf::from(&path);
+    // 只接受真实存在的 .deb 绝对路径，防止把任意路径交给 pkexec
+    if !package.is_absolute() || package.extension().and_then(|e| e.to_str()) != Some("deb") {
+        return Err(format!("非法的安装包路径: {path}"));
+    }
+    if !package.is_file() {
+        return Err(format!("安装包不存在或已被移动: {path}"));
+    }
+
+    // pkexec 会重置环境，apt-get 用绝对参数路径不依赖调用方 PATH
+    let output = tokio::process::Command::new("pkexec")
+        .arg("apt-get")
+        .arg("install")
+        .arg("-y")
+        .arg(&package)
+        .output()
+        .await
+        .map_err(|e| format!("无法启动安装命令（需要 pkexec）: {e}"))?;
+
+    if output.status.success() {
+        tracing::info!(%path, "deb 更新包应用内安装成功");
+        return Ok(());
+    }
+    // 依赖缺失 / 授权取消等都会走到这里：把输出尾部带给前端定位
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
+    );
+    let tail: String = combined.chars().rev().take(400).collect::<String>().chars().rev().collect();
+    Err(format!(
+        "安装失败（退出码 {:?}）: {}",
+        output.status.code(),
+        tail.trim()
+    ))
 }
 
-/// 在系统文件管理器中打开目录（各平台命令不同，失败不影响下载结果）
-fn open_directory(dir: &Path) {
+/// 回退展示：直接打开安装包文件本身
+///
+/// Linux 上 xdg-open 对 .deb 会唤起系统包安装器（deepin/deb-installer 等），
+/// 比「打开下载目录让用户自己找」少两步。
+#[tauri::command]
+pub async fn reveal_update_package(path: String) -> Result<(), String> {
+    let package = PathBuf::from(&path);
+    if !package.is_file() {
+        return Err(format!("文件不存在: {path}"));
+    }
+
     #[cfg(target_os = "linux")]
     let program = "xdg-open";
     #[cfg(target_os = "macos")]
@@ -135,7 +179,18 @@ fn open_directory(dir: &Path) {
     #[cfg(target_os = "windows")]
     let program = "explorer";
 
-    let _ = std::process::Command::new(program).arg(dir).spawn();
+    std::process::Command::new(program)
+        .arg(&package)
+        .spawn()
+        .map_err(|e| format!("打开安装包失败: {e}"))?;
+    Ok(())
+}
+
+/// 规范化清单中的 SHA-256：去掉 `sha256:` 前缀与所有空白（含换行），统一小写
+fn normalize_sha256(raw: &str) -> String {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let lower = compact.to_ascii_lowercase();
+    lower.strip_prefix("sha256:").unwrap_or(&lower).to_string()
 }
 
 /// 下载重试次数
