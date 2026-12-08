@@ -12,7 +12,8 @@ interface ColumnMeta {
 
 /** 单元格编辑：oldRowData 为修改前的整行，用于定位被修改的行 */
 interface CellEdit {
-  rowIndex: number
+  /** 稳定行身份；兼容数字行号，同一原始行的多个单元格必须使用相同身份 */
+  rowIndex: number | string
   colIndex: number
   oldRowData?: unknown[] | null
   newValue: unknown
@@ -30,6 +31,33 @@ export function isBinaryType(dataType?: string): boolean {
   if (!dataType) return false
   const lower = dataType.toLowerCase()
   return BINARY_TYPE_KEYWORDS.some(keyword => lower.includes(keyword))
+}
+
+const TEXTUAL_TYPE_KEYWORDS = ['char', 'text', 'enum', 'set']
+
+/**
+ * 是否为文本列。只有文本列的「清空输入框」按空字符串 '' 保存；
+ * 二进制 / 日期时间 / 数值等列维持「清空即 NULL」的既有语义，
+ * 避免 SET col = '' 写入非法值（如 JSON 校验失败、严格模式整数报错）。
+ */
+export function isTextualType(dataType?: string): boolean {
+  if (!dataType) return false
+  const lower = dataType.toLowerCase()
+  return TEXTUAL_TYPE_KEYWORDS.some(keyword => lower.includes(keyword))
+}
+
+/**
+ * 把行内编辑输入还原为单元格值，区分「空文本」与「NULL」（H-09）：
+ * - 有输入 → 原样作为文本；
+ * - 空输入且原值就是 NULL → 保持 NULL（未输入视为未修改，不产生 UPDATE）；
+ * - 空输入的非文本列（二进制 / 日期时间 / 数值等）→ NULL，维持既有行为；
+ * - 空输入的文本列 → 空字符串 ''，显式置 NULL 走右键菜单「设为 NULL」。
+ */
+export function resolveEditedValue(originalValue: unknown, inputValue: string, dataType?: string): unknown {
+  if (inputValue !== '') return inputValue
+  if (originalValue === null || originalValue === undefined) return null
+  if (!isTextualType(dataType)) return null
+  return ''
 }
 
 function formatStringLiteral(value: string, driver: DriverKind): string {
@@ -52,8 +80,13 @@ function formatBinaryLiteral(base64: string, driver: DriverKind): string {
 
 /**
  * 将 JS 值转换为 SQL 字面量。
- * MySQL 默认开启反斜杠转义，因此字符串需同时转义 `\` 与 `'`；
- * PG 只翻倍单引号。二进制列的值是 Base64，需按方言还原为字节字面量。
+ * MySQL 单引号按 SQL 标准翻倍为 ''，而不是 \'（H-11）：会话开启 NO_BACKSLASH_ESCAPES
+ * 时反斜杠不再是转义字符，\' 会被解析成「字面反斜杠 + 提前终止的引号」，含单引号的
+ * UPDATE/INSERT 直接失败；'' 在默认模式与 NO_BACKSLASH_ESCAPES 模式下都表示字面单引号，
+ * 两种模式通用。前端拿不到会话 sql_mode（连接属性/IPC 均无该信息），因此保留反斜杠
+ * 转义以保默认模式正确（不转义会把 `a\b` 之类值写错）；若会话恰好开启了
+ * NO_BACKSLASH_ESCAPES，含反斜杠的值会多一层字面反斜杠——不破坏语句结构、不产生注入，
+ * 仅该类值不逐字节保真。PG 只翻倍单引号。二进制列的值是 Base64，需按方言还原为字节字面量。
  */
 export function formatSqlValue(value: unknown, options: SqlValueOptions = {}): string {
   const driver = options.driver ?? 'mysql'
@@ -121,7 +154,7 @@ export function collectTableChanges(params: {
   const driver = params.driver ?? 'mysql'
   const changes: TableChange[] = []
 
-  const rowUpdates = new Map<number, { oldRow: unknown[]; values: Map<number, unknown> }>()
+  const rowUpdates = new Map<number | string, { oldRow: unknown[]; values: Map<number, unknown> }>()
   for (const cell of edits) {
     if (!cell.oldRowData) continue
     let entry = rowUpdates.get(cell.rowIndex)
@@ -182,4 +215,40 @@ export function collectTableChanges(params: {
   }
 
   return changes
+}
+
+/** 后端 apply_table_changes 的返回结构：applied 为语句总数，unchanged 为影响 0 行的 UPDATE/DELETE 数 */
+export interface ApplyChangesReport {
+  applied: number
+  unchanged: number
+}
+
+/** 保存结果汇总：区分实际生效与未生效（影响 0 行）的语句数 */
+export interface ApplyChangesSummary {
+  /** 提交的语句总数 */
+  total: number
+  /** 实际生效的语句数 */
+  effective: number
+  /** 影响 0 行而未生效的语句数（记录可能已被他人变更或不存在） */
+  skipped: number
+}
+
+/**
+ * 汇总保存结果（H-13）：UPDATE / DELETE 按主键定位，影响 0 行说明记录已被他人
+ * 变更或不存在，必须向用户显式提示而不是静默成功。行已不存在时后端会直接报错
+ * 回滚，unchanged 只统计 0 行命中但行仍在的情况；这里对返回值做防御性钳制，
+ * 保证不产生负数，也不会把 INSERT 误计入未生效。
+ */
+export function summarizeApplyResult(
+  changes: TableChange[],
+  report: ApplyChangesReport
+): ApplyChangesSummary {
+  const total = changes.length
+  const mutableCount = changes.filter(change => change.kind !== 'insert').length
+  const skipped = Math.min(Math.max(report.unchanged, 0), mutableCount)
+  return {
+    total,
+    effective: Math.max(total - skipped, 0),
+    skipped
+  }
 }

@@ -616,6 +616,7 @@ async function rerunHistory(entry: QueryHistoryEntry) {
       active.id,
       entry.params,
       true,
+      entry.database,
     )
     return
   }
@@ -653,6 +654,7 @@ async function rerunHistory(entry: QueryHistoryEntry) {
     connected.id,
     entry.params,
     true,
+    entry.database,
   )
 }
 
@@ -948,9 +950,10 @@ async function openSavedConnection(savedConn: SavedConnection) {
 // 断开指定连接
 async function disconnectConnection(connectionId: string) {
   try {
-    // 关闭该连接的所有表格
+    // 等待每个脏 Tab 的决定；用户取消保存/关闭时中止断连，避免未保存修改丢失或保存到其他连接。
     if (mainContentRef.value?.closeConnectionTabs) {
-      mainContentRef.value.closeConnectionTabs(connectionId)
+      const allowed = await mainContentRef.value.closeConnectionTabs(connectionId)
+      if (allowed === false) return
     }
 
     await store.disconnect(connectionId)
@@ -1024,21 +1027,20 @@ async function openDatabase(connectionId: string, dbName: string) {
   }
 }
 
-// 关闭数据库（收起）
-function closeDatabase(connectionId: string, dbName: string) {
+// 关闭数据库（收起）；若用户取消未保存标签的关闭，则保留数据库展开状态。
+async function closeDatabase(connectionId: string, dbName: string) {
+  if (mainContentRef.value?.closeDatabaseTabs) {
+    const allowed = await mainContentRef.value.closeDatabaseTabs(connectionId, dbName)
+    if (allowed === false) return
+  }
+
   const key = `${connectionId}.${dbName}`
-  // 从活跃数据库中移除
   activeDatabases.delete(key)
   expandedDatabases.delete(key)
-  // 同时收起该数据库下的所有分类
   for (const catKey of expandedCategories) {
     if (catKey.startsWith(key)) expandedCategories.delete(catKey)
   }
-  // 如果当前选中的是该数据库，清空选中
-  if (selectedDatabase.value === key) {
-    selectedDatabase.value = ''
-  }
-  // 右侧信息面板若显示该库或其下的表，同步关闭
+  if (selectedDatabase.value === key) selectedDatabase.value = ''
   if (
     (selectedInfoType.value === 'database' || selectedInfoType.value === 'table') &&
     selectedInfoData.value.connectionId === connectionId &&
@@ -1046,8 +1048,6 @@ function closeDatabase(connectionId: string, dbName: string) {
   ) {
     closeInfoPanel()
   }
-  // 关闭该数据库下所有打开的表Tab
-  mainContentRef.value?.closeDatabaseTabs(connectionId, dbName)
 }
 
 // 切换分类展开
@@ -1213,8 +1213,11 @@ async function onDatabaseDesignerSaved(databaseName: string) {
 
 // 备份还原完成后刷新受影响的数据库
 async function onDatabaseRestored(connectionId: string, database: string) {
-  // 旧表可能已被还原脚本删除，关闭该库下的表 Tab，避免残留失效数据
-  mainContentRef.value?.closeDatabaseTabs(connectionId, database)
+  // 旧表可能已被还原脚本删除，关闭该库下的表 Tab；用户取消时保留标签并停止后续刷新。
+  if (mainContentRef.value?.closeDatabaseTabs) {
+    const allowed = await mainContentRef.value.closeDatabaseTabs(connectionId, database)
+    if (allowed === false) return
+  }
   delete connectionDatabaseTables[connectionId]?.[database]
   await loadConnectionDatabases(connectionId, true)
   await loadDatabaseTables(connectionId, database, true)
@@ -1489,8 +1492,9 @@ async function startImportSql(connectionId: string, database: string, filePath: 
       importTask.value.done = true
       importTask.value.success = true
     }
-    // 导入脚本可能重建表结构，关闭旧 Tab 并强制刷新表列表
-    mainContentRef.value?.closeDatabaseTabs(connectionId, database)
+    // 导入脚本可能重建表结构，关闭旧 Tab 并强制刷新表列表；用户取消保存时保留标签并停止刷新
+    const allowed = await mainContentRef.value?.closeDatabaseTabs?.(connectionId, database)
+    if (allowed === false) return
     delete connectionDatabaseTables[connectionId]?.[database]
     await loadConnectionDatabases(connectionId, true)
     await loadDatabaseTables(connectionId, database, true)
@@ -1585,9 +1589,9 @@ async function handleDatabaseMenu(action: string) {
           showError(t('app.deleteDatabaseFailed', { error: String(e) }))
           break
         }
-        // 关闭该数据库下已打开的表 Tab，再清理所有相关缓存与选中状态
+        // 数据库已删除，关闭残留表 Tab；若用户取消保存，保留标签但继续清理已不存在的库状态。
+        await mainContentRef.value?.closeDatabaseTabs?.(connectionId, database)
         const key = `${connectionId}.${database}`
-        mainContentRef.value?.closeDatabaseTabs(connectionId, database)
         expandedDatabases.delete(key)
         activeDatabases.delete(key)
         for (const catKey of Array.from(expandedCategories)) {
@@ -1614,8 +1618,8 @@ async function handleDatabaseMenu(action: string) {
       try {
         await browserStore.executeSql(connectionId, database, `DROP DATABASE ${quoteIdentifier(database, driver)}`)
         const key = `${connectionId}.${database}`
-        // 关闭该数据库下已打开的表 Tab，再清理所有相关缓存与选中状态
-        mainContentRef.value?.closeDatabaseTabs(connectionId, database)
+        // 数据库已删除，等待用户处理残留表标签后再清理界面状态。
+        await mainContentRef.value?.closeDatabaseTabs?.(connectionId, database)
         expandedDatabases.delete(key)
         activeDatabases.delete(key)
         for (const catKey of Array.from(expandedCategories)) {
@@ -1807,9 +1811,13 @@ async function handleTableMenu(action: string) {
         requireAcknowledge: true,
       })
       if (!confirmed) break
+      // 先对要删除的表逐个走脏标签关闭确认（保存/放弃/取消）；任一取消则中止整个删表，
+      // 避免先 DROP 之后用户再选“保存”注定失败。
+      const closed = await mainContentRef.value?.closeTableTabsByNames?.(connectionId, database, names)
+      if (closed === false) break
       try {
         await browserStore.dropTables(connectionId, database, names)
-        // 关闭这些表已打开的 Tab，避免残留失效数据
+        // DROP 成功后清理可能残留的 Tab（兜底，正常已在上一步关闭），避免残留失效数据
         for (const name of names) {
           mainContentRef.value?.dataTableRef?.closeTableById(`${connectionId}.${database}.${name}`)
         }

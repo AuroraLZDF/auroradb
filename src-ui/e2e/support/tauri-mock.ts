@@ -8,6 +8,7 @@ import type { Page } from '@playwright/test'
  * 让前端代码无需任何改动就能跑在 Vite dev server 上：
  * - 后端命令按「内存表 + fixture 列定义」返回固定数据；
  * - `apply_table_changes` 会把 UPDATE 语句回写到内存行，保证保存后重新加载能看到新值；
+ * - `window.__e2e.simulateUnchanged = true` 可注入 H-13 异常：apply_table_changes 跳过写库并上报 unchanged；
  * - 所有调用都记录在 `window.__e2e.calls`，供用例断言「哪个命令被调用了」。
  */
 
@@ -29,6 +30,8 @@ export interface MockFixture {
   table: string
   columns: MockColumn[]
   rows: unknown[][]
+  /** 对象树中额外的数据库（仅出现在列表层，表共用 fixture 数据），用于多库选择场景 */
+  extraDatabases?: string[]
 }
 
 export interface InvokeCall {
@@ -59,12 +62,22 @@ export const FIXTURE: MockFixture = {
 /** 在每个页面加载前注入 Tauri mock，必须在 `page.goto` 之前调用 */
 export async function installTauriMock(page: Page, fixture: MockFixture = FIXTURE): Promise<void> {
   await page.addInitScript((data: MockFixture) => {
+    interface TableState {
+      columns: typeof columns
+      rows: unknown[][]
+    }
+
     interface MockState {
       calls: InvokeCall[]
       rows: unknown[][]
+      tables: Record<string, TableState>
       connectionId: string
       database: string
       connected: boolean
+      /** H-13 异常注入开关：为 true 时 apply_table_changes 跳过写库并上报 unchanged */
+      simulateUnchanged: boolean
+      /** 执行失败注入开关：为 true 时 execute_sql 抛出 MySQL 语法错误，验证失败后的恢复路径 */
+      simulateSqlError: boolean
     }
 
     type Args = Record<string, unknown>
@@ -72,9 +85,12 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
     const state: MockState = {
       calls: [],
       rows: data.rows.map((row) => row.slice()),
+      tables: {},
       connectionId: '',
       database: data.database,
       connected: false,
+      simulateUnchanged: false,
+      simulateSqlError: false,
     }
 
     const columns = data.columns.map((column) => ({
@@ -222,11 +238,20 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
     // ---- 命令路由 ----
 
     function databaseTree() {
-      return [{ id: `db_${data.database}`, name: state.database, object_type: 'Database' }]
+      const extras = (data.extraDatabases ?? []).map((name, index) => ({
+        id: `db_extra_${index}`,
+        name,
+        object_type: 'Database' as const,
+      }))
+      return [{ id: `db_${data.database}`, name: state.database, object_type: 'Database' }, ...extras]
     }
 
     function tableTree() {
-      return [{ id: `tbl_${data.table}`, name: data.table, object_type: 'Table' }]
+      return [
+        { id: `tbl_${data.table}`, name: data.table, object_type: 'Table' },
+        { id: 'tbl_orders', name: 'orders', object_type: 'Table' },
+        { id: 'tbl_products', name: 'products', object_type: 'Table' },
+      ]
     }
 
     /** 过滤条件语义与 Rust 侧保持一致：Like = 包含匹配（无通配符时自动补 %）。 */
@@ -264,12 +289,17 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
 
     function queryTableData(args: Args) {
       const request = (args.request ?? {}) as {
+        table?: string
         page?: number
         page_size?: number
         search?: string
         filters?: DataFilterCondition[]
         filter_logic?: string
       }
+      const table = request.table || data.table
+      const tableState = state.tables[table]
+      const tableColumns = tableState?.columns ?? columns
+      const tableRows = tableState?.rows ?? state.rows
       const page = request.page ?? 1
       const pageSize = request.page_size ?? 100
       const keyword = (request.search ?? '').trim().toLowerCase()
@@ -281,15 +311,17 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
           : isOr
             ? filters.some((filter) => matchesFilter(row, filter))
             : filters.every((filter) => matchesFilter(row, filter))
-      const rows = state.rows.filter(
+      const rows = tableRows.filter(
         (row) =>
           matchedFilters(row) &&
           (!keyword || row.some((cell) => cellText(cell).toLowerCase().includes(keyword))),
       )
       const start = (page - 1) * pageSize
       return {
-        columns,
-        rows: rows.slice(start, start + pageSize),
+        columns: tableColumns,
+        // 逐行浅拷贝：真实 IPC 会传回全新数组，前端对单元格的本地修改
+        // 不得污染 mock 的「后端」状态（否则 H-13 的 unchanged 场景无法观察）
+        rows: rows.slice(start, start + pageSize).map((row) => row.slice()),
         total_count: rows.length,
         page,
         page_size: pageSize,
@@ -297,9 +329,11 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
       }
     }
 
-    function tableStructure() {
+    function tableStructure(args: Args) {
+      const table = String(args.table || data.table)
+      const tableColumns = state.tables[table]?.columns ?? columns
       return {
-        table_name: data.table,
+        table_name: table,
         engine: 'InnoDB',
         charset: 'utf8mb4',
         collation: 'utf8mb4_general_ci',
@@ -309,7 +343,7 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
         create_time: '2026-01-01 00:00:00',
         update_time: '2026-01-01 00:00:00',
         create_statement: `CREATE TABLE \`${data.table}\` (id INT PRIMARY KEY)`,
-        columns: columns.map((column) => ({
+        columns: tableColumns.map((column) => ({
           name: column.name,
           data_type: column.data_type,
           is_nullable: column.is_nullable,
@@ -344,6 +378,18 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
     }
 
     function executeSql(args: Args) {
+      // 执行失败注入：模拟真实 MySQL 语法错误（含换行 near 片段与 "at line N"，
+      // N 可超过文档行数，触发错误行定位/高亮链路）
+      if (state.simulateSqlError) {
+        throw new Error(
+          "数据库错误（4200）：You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'VALUES\n" +
+            "  (68322, 21092),\n" +
+            "  (50750, 66403),\n" +
+            "  (5382, 70144),\n" +
+            "  (46953, 98022),\n" +
+            "' at line 13",
+        )
+      }
       const sql = String(args.sql ?? '')
       // 只读语句返回整表结果集，其余语句按「影响 1 行」处理
       if (/^\s*(select|show|desc|describe|explain)\b/i.test(sql)) {
@@ -365,8 +411,27 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
 
     function applyTableChanges(args: Args) {
       const changes = (args.changes ?? []) as Array<{ kind?: string; sql?: string }>
+      // H-13 注入开关：模拟「UPDATE/DELETE 影响 0 行」（记录可能已被他人变更或不存在），
+      // 跳过写库并按真实后端语义上报 unchanged（applied 仍为语句总数）。
+      // 每个用例都有独立页面与独立 state，无需跨用例清理；用例内自行复位。
+      if (state.simulateUnchanged) {
+        return {
+          applied: changes.length,
+          unchanged: changes.filter((change) => change.kind !== 'insert').length,
+        }
+      }
+      // orders 用独立行集；users 继续走默认 state.rows。
+      const orders = state.tables.orders
       for (const change of changes) {
-        if (change.kind === 'update' && change.sql) applyUpdate(change.sql)
+        if (change.kind === 'update' && change.sql) {
+          if (/`?orders`?/i.test(change.sql) && orders) {
+            const target = state.rows
+            state.rows = orders.rows
+            try { applyUpdate(change.sql) } finally { state.rows = target }
+          } else {
+            applyUpdate(change.sql)
+          }
+        }
       }
       return { applied: changes.length, unchanged: 0 }
     }
@@ -380,6 +445,21 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
           state.connectionId = config.id ?? 'conn_e2e'
           state.database = config.database || data.database
           state.connected = true
+          state.tables.orders = {
+            columns: [
+              { name: 'id', data_type: 'int', is_nullable: false, is_primary: true, is_auto_increment: true },
+              { name: 'amount', data_type: 'int', is_nullable: true, is_primary: false, is_auto_increment: false },
+            ],
+            rows: [[10, 100]],
+          }
+          // 第三张表：供「多标签批量关闭 → 相邻 Tab 自动激活」场景使用
+          state.tables.products = {
+            columns: [
+              { name: 'id', data_type: 'int', is_nullable: false, is_primary: true, is_auto_increment: true },
+              { name: 'name', data_type: 'varchar', is_nullable: true, is_primary: false, is_auto_increment: false },
+            ],
+            rows: [[1, 'P1'], [2, 'P2']],
+          }
           return connectionStatus()
         }
         case 'disconnect':
@@ -392,7 +472,11 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
         case 'query_table_data':
           return queryTableData(args)
         case 'get_table_structure':
-          return tableStructure()
+          return tableStructure(args)
+        case 'get_referencing_foreign_keys':
+          // 单元格右键菜单会拉取「指向其它表的外键」；fixture 无外键，返回空数组
+          // （不能返回 null：前端直接对结果取 .length）
+          return []
         case 'get_database_info':
           return databaseInfo()
         case 'get_schema_snapshot':
@@ -452,7 +536,12 @@ export async function installTauriMock(page: Page, fixture: MockFixture = FIXTUR
     tauriWindow.__TAURI_INTERNALS__ = {
       invoke: (cmd: string, args?: Args) => {
         state.calls.push({ cmd, args: args ?? {} })
-        return Promise.resolve(handleCommand(cmd, args ?? {}))
+        // 命令处理器抛错时转为 Promise 拒绝，与真实 Tauri invoke 的失败语义一致
+        try {
+          return Promise.resolve(handleCommand(cmd, args ?? {}))
+        } catch (e) {
+          return Promise.reject(e instanceof Error ? e.message : String(e))
+        }
       },
       transformCallback: (callback?: unknown) => {
         const id = nextCallbackId

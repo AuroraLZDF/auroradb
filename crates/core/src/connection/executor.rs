@@ -20,8 +20,8 @@ use sqlx::mysql::MySqlPool;
 use sqlx::postgres::{PgConnection, PgPool};
 use sqlx::{Acquire, Column, Executor, MySql, MySqlConnection, Postgres, Row, Statement};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
@@ -36,10 +36,8 @@ struct ExecState {
     session: Arc<Mutex<Option<sqlx::pool::PoolConnection<MySql>>>>,
     /// PostgreSQL 持久会话连接（SET search_path 等会话设置的落点），懒创建
     pg_session: Arc<Mutex<Option<sqlx::pool::PoolConnection<Postgres>>>>,
-    query_cancel: Arc<AtomicBool>,
-    query_notify: Arc<Notify>,
-    /// 是否有查询正在执行（取消时判断是否需要丢弃事务）
-    query_running: Arc<AtomicBool>,
+    /// 本次执行的在途查询代次票据：取消按代次判定，结束时由 Drop 递减在途计数
+    ticket: QueryTicket,
     metadata_cache: Arc<Mutex<HashMap<String, (Instant, MetadataCacheValue)>>>,
     /// 建立连接时配置的默认库（PG 用来判断是否需要切换到其他库的连接池）
     config: ExecConfigSnapshot,
@@ -70,22 +68,242 @@ struct StreamedRows<R> {
     multiple_result_sets: bool,
 }
 
-/// 独立查询（表浏览/导出）的运行标志守卫：与 `execute` 共用同一套取消标志，
-/// 使前端「取消查询」能中断它；drop 时复位，避免取消请求后续误杀新查询。
-struct QueryRunGuard(Arc<AtomicBool>);
+/// 每连接的在途查询登记（H-04 修复）：操作代次 + 取消水位 + 并发计数。
+///
+/// 此前连接上只有一个 `query_cancel` 布尔标志，并发下有两个缺陷：
+/// - 一个查询结束把标志清零，另一个并发查询随即失去取消资格（`query_running` 互相清零）；
+/// - 新查询发起时复位标志，与 cancel_query 的置位存在竞态，取消请求可能被新查询吞掉。
+///
+/// 改为「代次归属」：每次查询发起登记一个单调递增代次；cancel_query 推进取消水位，
+/// 只有早于水位的代次（登记时尚在途的查询）会被终止，之后发起的查询拿到更高代次，
+/// 不受本次取消影响。
+struct QueryRegistration {
+    /// 下一次登记使用的代次（单调递增；cancel_query 只读不写）
+    next_generation: AtomicU64,
+    /// 取消水位：代次小于该值的在途查询都应终止（0 = 无取消）
+    cancel_watermark: AtomicU64,
+    /// 在途查询数（并发计数：发起时递增、结束时递减，绝不清零）
+    running: AtomicUsize,
+    /// 因取消/超时中断而丢弃会话事务的代次（0 = 无；cancel_query 据此回报前端）
+    transaction_dropped_generation: AtomicU64,
+    /// 取消唤醒：cancel_query 置水位后唤醒等待中的执行方
+    notify: Notify,
+    /// 旧 `ManagedConnection.query_running` 布尔标志的镜像：保持「是否有在途查询」语义不变，
+    /// 在途计数 0↔非0 的转换点同步更新
+    running_flag: Option<Arc<AtomicBool>>,
+}
 
-impl QueryRunGuard {
-    fn start(cancel: &Arc<AtomicBool>, running: &Arc<AtomicBool>) -> Self {
-        cancel.store(false, Ordering::SeqCst);
-        running.store(true, Ordering::SeqCst);
-        Self(running.clone())
+impl QueryRegistration {
+    fn new(running_flag: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            next_generation: AtomicU64::new(1),
+            cancel_watermark: AtomicU64::new(0),
+            running: AtomicUsize::new(0),
+            transaction_dropped_generation: AtomicU64::new(0),
+            notify: Notify::new(),
+            running_flag,
+        }
+    }
+
+    /// 取消当前所有在途查询：推进取消水位并唤醒执行方。
+    /// 之后登记的查询拿到更高代次，不会被本次取消误杀。
+    fn cancel_all_in_flight(&self) {
+        self.cancel_watermark
+            .store(self.next_generation.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// 消费「事务被丢弃」登记：仅当登记代次不低于 `previous_watermark`（本次取消
+    /// 前的水位，即该查询未被上一次取消终止）时报告。swap 清零的消费语义——同一条
+    /// 记录只回报一次，残留记录不会再让下一次 cancel_query 误报「取消导致事务回滚」。
+    fn take_transaction_dropped(&self, previous_watermark: u64) -> bool {
+        let dropped = self
+            .transaction_dropped_generation
+            .swap(0, Ordering::SeqCst);
+        dropped != 0 && dropped >= previous_watermark
     }
 }
 
-impl Drop for QueryRunGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+/// 连接级查询登记表：连接 ID → 在途查询登记。
+///
+/// `ManagedConnection` 的字段在 manager.rs 定义、不在本批改动范围，登记条目放在这里的
+/// 全局映射中：connect 时登记、disconnect 时摘除，不会跨连接泄漏；同 ID 并发重连时
+/// 保留先建条目，避免覆盖在用连接的计数。
+fn query_registrations() -> &'static std::sync::Mutex<HashMap<String, Arc<QueryRegistration>>> {
+    static REGISTRATIONS: OnceLock<std::sync::Mutex<HashMap<String, Arc<QueryRegistration>>>> =
+        OnceLock::new();
+    REGISTRATIONS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// 取指定连接的查询登记条目（不存在则创建）
+fn query_registration(connection_id: &str) -> Arc<QueryRegistration> {
+    query_registrations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(connection_id.to_string())
+        .or_insert_with(|| Arc::new(QueryRegistration::new(None)))
+        .clone()
+}
+
+/// 连接建立时登记查询条目，并挂接旧 `query_running` 布尔标志的镜像；
+/// 已有条目（同 ID 并发重连）时保留先建条目。
+pub(super) fn init_query_registration(connection_id: &str, running_flag: Arc<AtomicBool>) {
+    query_registrations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(connection_id.to_string())
+        .or_insert_with(|| Arc::new(QueryRegistration::new(Some(running_flag))));
+}
+
+/// 连接断开时摘除查询登记条目，避免计数与代次跨连接串线
+pub(super) fn reset_query_registration(connection_id: &str) {
+    query_registrations()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(connection_id);
+}
+
+/// 取消指定连接上的所有在途查询：推进取消水位并唤醒执行方（H-04）。
+///
+/// 返回取消时是否确有在途查询；供 SQLite 整库还原等连接级操作在拆池前通知执行方。
+/// 之后发起的查询拿到更高代次，不会被本次取消误杀。
+pub(super) fn cancel_connection_queries(connection_id: &str) -> bool {
+    let registration = query_registration(connection_id);
+    if registration.running.load(Ordering::SeqCst) == 0 {
+        return false;
     }
+    registration.cancel_all_in_flight();
+    true
+}
+
+/// 一次在途查询的代次票据：发起时登记代次并递增在途计数，Drop 时递减。
+///
+/// 取消按代次判定（早于取消水位的代次被终止），查询结束只递减计数，
+/// 不再把其他并发查询的在途标志清零。
+#[derive(Clone)]
+struct QueryTicket {
+    registration: Arc<QueryRegistration>,
+    generation: u64,
+}
+
+impl QueryTicket {
+    /// 查询发起时登记：分配代次并递增在途计数
+    fn register(registration: &Arc<QueryRegistration>) -> Self {
+        let generation = registration.next_generation.fetch_add(1, Ordering::SeqCst);
+        if registration.running.fetch_add(1, Ordering::SeqCst) == 0 {
+            if let Some(flag) = &registration.running_flag {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        Self {
+            registration: registration.clone(),
+            generation,
+        }
+    }
+
+    /// 本代次是否已被取消（早于取消水位）
+    fn is_cancelled(&self) -> bool {
+        self.generation < self
+            .registration
+            .cancel_watermark
+            .load(Ordering::SeqCst)
+    }
+
+    /// 取消唤醒句柄：cancel_query 置水位后唤醒等待中的执行方
+    fn notify(&self) -> &Notify {
+        &self.registration.notify
+    }
+
+    /// 登记本代次丢弃了会话事务（事务连接被取消中断），供 cancel_query 回报前端。
+    /// 仅在确因取消水位中断时登记：超时等中止同样会丢弃事务并各自直接向调用方
+    /// 报错，若也登记进来，残留记录会让下一次 cancel_query 误报「取消导致事务回滚」。
+    fn mark_transaction_dropped(&self) {
+        if !self.is_cancelled() {
+            return;
+        }
+        self.registration
+            .transaction_dropped_generation
+            .store(self.generation, Ordering::SeqCst);
+    }
+}
+
+impl Drop for QueryTicket {
+    fn drop(&mut self) {
+        if self.registration.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Some(flag) = &self.registration.running_flag {
+                flag.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// 查询被取消或超时的错误标记。
+///
+/// `connection_broken` 区分两种情形：
+/// - `true`：查询 future 已被丢弃，物理连接的协议流未走完，sqlx 会关闭该连接，
+///   正在其上执行的会话事务必须一并丢弃；
+/// - `false`：查询发起前即被取消（future 尚未轮询），连接仍然健康。
+///
+/// 用结构化错误而非字符串判断，调用方据此决定是否丢弃事务（空闲用户事务不因取消被回滚）。
+#[derive(Debug)]
+struct QueryAborted {
+    /// 展示给用户的说明
+    message: String,
+    /// 物理连接是否已不可复用（事务必须丢弃）
+    connection_broken: bool,
+}
+
+impl QueryAborted {
+    /// 查询发起前即被取消：连接完好
+    fn pre_start() -> Self {
+        Self {
+            message: "查询已被用户取消".to_string(),
+            connection_broken: false,
+        }
+    }
+
+    /// 执行中途被取消：future 已丢弃，连接协议流被破坏
+    fn interrupted() -> Self {
+        Self {
+            message: "查询已被用户取消".to_string(),
+            connection_broken: true,
+        }
+    }
+
+    /// 执行超时：future 已丢弃，连接协议流被破坏
+    fn timeout(limit: Duration) -> Self {
+        Self {
+            message: format!(
+                "查询执行超过 {} 秒，已终止；请优化 SQL 或缩小查询范围",
+                limit.as_secs()
+            ),
+            connection_broken: true,
+        }
+    }
+
+    /// 自定义说明的中断错误（整表导出的超时文案与交互式查询不同）
+    fn with_message(message: String, connection_broken: bool) -> Self {
+        Self {
+            message,
+            connection_broken,
+        }
+    }
+}
+
+impl std::fmt::Display for QueryAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for QueryAborted {}
+
+/// 错误链中是否带有「物理连接已中断」的查询中止标记
+fn is_connection_broken(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<QueryAborted>())
+        .any(|aborted| aborted.connection_broken)
 }
 
 /// 单条 SQL 执行超时：交互式查询的宽松上限，超时即丢弃查询 future（连接关闭，服务端随之终止查询）
@@ -101,37 +319,40 @@ const MAX_EXPORT_DURATION: Duration = Duration::from_secs(1800);
 ///
 /// 取消/超时即丢弃查询 future：该物理连接协议流未完成，sqlx 将其关闭而非归还连接池，
 /// MySQL 服务端检测到客户端断开后会终止该查询，因此无需额外发起 KILL QUERY。
-async fn run_query<R, F>(fut: F, cancel: &AtomicBool, notify: &Notify) -> Result<R>
+/// 取消按代次判定：早于取消水位的代次立即拒绝或终止，之后登记的查询不受影响。
+async fn run_query<R, F, E>(fut: F, ticket: &QueryTicket) -> Result<R>
 where
-    F: std::future::Future<Output = std::result::Result<R, sqlx::Error>>,
+    F: std::future::Future<Output = std::result::Result<R, E>>,
+    E: Into<anyhow::Error>,
 {
-    run_query_within(fut, cancel, notify, MAX_QUERY_DURATION).await
+    run_query_within(fut, ticket, MAX_QUERY_DURATION).await
 }
 
 /// 同 `run_query`，但可指定超时时长（整表导出等长任务用）。
-async fn run_query_within<R, F>(
+async fn run_query_within<R, F, E>(
     fut: F,
-    cancel: &AtomicBool,
-    notify: &Notify,
+    ticket: &QueryTicket,
     limit: Duration,
 ) -> Result<R>
 where
-    F: std::future::Future<Output = std::result::Result<R, sqlx::Error>>,
+    F: std::future::Future<Output = std::result::Result<R, E>>,
+    E: Into<anyhow::Error>,
 {
-    // 本次执行开始前已有取消请求（先于执行到达）时立即拒绝
-    if cancel.load(Ordering::SeqCst) {
-        return Err(anyhow!("查询已被用户取消"));
+    // 本次执行开始前已有取消请求（先于执行到达）时立即拒绝：
+    // 查询尚未轮询，物理连接协议流完好，事务连接仍可复用
+    if ticket.is_cancelled() {
+        return Err(QueryAborted::pre_start().into());
     }
     tokio::pin!(fut);
     let outcome = tokio::time::timeout(limit, async {
         loop {
-            if cancel.load(Ordering::SeqCst) {
+            if ticket.is_cancelled() {
                 return None;
             }
-            let notified = notify.notified();
+            let notified = ticket.notify().notified();
             tokio::select! {
                 r = fut.as_mut() => return Some(r),
-                // notified 可能错过通知，下一轮循环由 cancel 标志兜住
+                // notified 可能错过通知，下一轮循环由取消水位兜住
                 _ = notified => {}
             }
         }
@@ -139,14 +360,59 @@ where
     .await;
 
     match outcome {
-        Err(_) => Err(anyhow!(
-            "查询执行超过 {} 秒，已终止；请优化 SQL 或缩小查询范围",
-            limit.as_secs()
-        )),
-        Ok(None) => Err(anyhow!("查询已被用户取消")),
+        Err(_) => Err(QueryAborted::timeout(limit).into()),
+        Ok(None) => Err(QueryAborted::interrupted().into()),
         Ok(Some(Ok(r))) => Ok(r),
         Ok(Some(Err(e))) => Err(e.into()),
     }
+}
+
+/// 手动事务 API（session.rs 的 begin/commit/rollback_transaction）的语句执行保护。
+///
+/// 这三个方法此前不经过 run_query，无取消通知、无超时保护，挂死的 BEGIN 不可取消
+///（H-08 纯 DML 迁移即受此影响）。这里复用与交互式查询一致的代次登记、取消判定
+/// 与 MAX_QUERY_DURATION 超时：
+/// - 语句尚未发出即被取消/超时（等待池连接、BEGIN 未开始）：无副作用，直接报错；
+/// - 语句已发出后被中断：事务随 future 丢弃，由 sqlx 的 Transaction Drop 自动回滚，
+///   连接协议流已破坏、sqlx 会将其关闭而非归还池，绝不复用半提交状态——与裸事务
+///   控制语句（`execute_transaction_control`）的 COMMIT/ROLLBACK 处理一致；
+///   事务槽由调用方在 await 前先行 take 清理，不残留半事务状态。
+///
+/// `register_drop` 仅 COMMIT/ROLLBACK 传 true：中断即登记丢弃代次，cancel_query
+/// 据此回报「取消导致事务回滚」；BEGIN 中断时尚未登记会话事务、无可回滚，不登记。
+pub(super) async fn run_transaction_step<R, F, E>(
+    connection_id: &str,
+    fut: F,
+    register_drop: bool,
+) -> Result<R>
+where
+    F: std::future::Future<Output = std::result::Result<R, E>>,
+    E: Into<anyhow::Error>,
+{
+    run_transaction_step_within(connection_id, fut, MAX_QUERY_DURATION, register_drop).await
+}
+
+/// 同 `run_transaction_step`，可指定超时时长（单测用极短超时验证中断路径）。
+async fn run_transaction_step_within<R, F, E>(
+    connection_id: &str,
+    fut: F,
+    limit: Duration,
+    register_drop: bool,
+) -> Result<R>
+where
+    F: std::future::Future<Output = std::result::Result<R, E>>,
+    E: Into<anyhow::Error>,
+{
+    let ticket = QueryTicket::register(&query_registration(connection_id));
+    let result = run_query_within(fut, &ticket, limit).await;
+    if register_drop {
+        if let Err(error) = &result {
+            if is_connection_broken(error) {
+                ticket.mark_transaction_dropped();
+            }
+        }
+    }
+    result
 }
 
 /// 由结果集首行构造列定义（列名 + 类型）。
@@ -909,6 +1175,59 @@ fn table_factor_name(factor: &sql_ast::TableFactor, driver: DriverKind) -> Resul
     }
 }
 
+/// SQL 编辑器直接提交的裸事务控制语句类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransactionControlKind {
+    /// BEGIN / START TRANSACTION：开启会话事务并登记
+    Begin,
+    /// COMMIT：提交并释放事务连接
+    Commit,
+    /// ROLLBACK：回滚并释放事务连接
+    Rollback,
+    /// SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT：不改变「事务进行中」状态
+    Savepoint,
+}
+
+/// 识别整段 SQL 是否为单条裸事务控制语句（H-03）。
+///
+/// 仅当解析结果恰好是一条事务控制语句时才识别：多语句脚本与 BEGIN…END 程序块
+/// 交回原路径处理，避免把 `BEGIN; INSERT …; COMMIT;` 截断或把存储过程体当事务开头。
+/// 解析失败（SHOW/DESC 等方言语法）返回 None，行为与旧版一致。
+/// 已知取舍：`START TRANSACTION READ ONLY` 等事务模式由 `pool.begin()` 发起时不会
+/// 透传给服务端（登记机制以 sqlx Transaction 为准）；`COMMIT AND CHAIN` 按普通
+/// COMMIT 处理，不自动链式开启新事务。
+fn detect_transaction_control(sql: &str, driver: DriverKind) -> Option<TransactionControlKind> {
+    let mut statements = match driver {
+        DriverKind::MySql => Parser::parse_sql(&MySqlDialect {}, sql),
+        DriverKind::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
+        DriverKind::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
+    }
+    .ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    match statements.remove(0) {
+        // statements 非空 / 带 exception 的是 BEGIN…END 程序块，不是事务开头
+        sql_ast::Statement::StartTransaction {
+            statements: body,
+            exception,
+            ..
+        } if body.is_empty() && exception.is_none() => Some(TransactionControlKind::Begin),
+        // end=true 是 END 块结束符，不是提交语句
+        sql_ast::Statement::Commit { end: false, .. } => Some(TransactionControlKind::Commit),
+        // ROLLBACK TO SAVEPOINT 只回退到保存点，不结束事务
+        sql_ast::Statement::Rollback { savepoint, .. } => Some(if savepoint.is_some() {
+            TransactionControlKind::Savepoint
+        } else {
+            TransactionControlKind::Rollback
+        }),
+        sql_ast::Statement::Savepoint { .. } | sql_ast::Statement::ReleaseSavepoint { .. } => {
+            Some(TransactionControlKind::Savepoint)
+        }
+        _ => None,
+    }
+}
+
 impl ConnectionManager {
     /// 执行SQL
     pub async fn execute(
@@ -924,7 +1243,7 @@ impl ConnectionManager {
         }
 
         // 只在取连接信息期间持有读锁：慢查询不能阻塞 connect/disconnect 等写操作
-        let (pool, state, is_main_database) = {
+        let (pool, state, is_main_database, driver) = {
             let connections = self.connections.read().await;
 
             let conn = connections
@@ -960,64 +1279,92 @@ impl ConnectionManager {
                     conn.current_database.as_deref(),
                 );
 
-            // 复位上一次的取消标志，确保新查询不被旧取消信号误杀
-            conn.query_cancel.store(false, Ordering::SeqCst);
-            conn.query_running.store(true, Ordering::SeqCst);
+            // 登记本次执行的查询代次（取消按代次判定；结束时由票据 Drop 递减在途计数，
+            // 并发查询各自持有代次，一个完成不会清零另一个的在途标志）
+            let ticket = QueryTicket::register(&query_registration(connection_id));
 
             let state = ExecState {
                 transaction: conn.transaction.clone(),
                 session: conn.session.clone(),
                 pg_session: conn.pg_session.clone(),
-                query_cancel: conn.query_cancel.clone(),
-                query_notify: conn.query_notify.clone(),
-                query_running: conn.query_running.clone(),
+                ticket,
                 metadata_cache: conn.metadata_cache.clone(),
                 config: ExecConfigSnapshot {
                     database: conn.config.database.clone(),
                     current_database: conn.current_database.clone(),
                 },
             };
-            (pool, state, is_main_database)
+            (pool, state, is_main_database, conn.config.driver)
         };
 
-        let outcome = match pool {
-            AnyPool::MySql(pool) => {
-                self.execute_mysql(&state, &pool, connection_id, database, sql)
+        // SQL 编辑器直接提交的裸事务控制语句（BEGIN/COMMIT/ROLLBACK/SAVEPOINT 族）：
+        // 必须路由到会话登记的事务连接上执行并登记事务状态，绝不能落到池中任意连接
+        //（MySQL 下后续语句可能落在不同连接；SQLite 池 max=1 且事务连接被钉扎，
+        // 语句级 BEGIN 会与登记事务冲突、报「重复 BEGIN」）。
+        // PG 的 database 在连接时固定、事务固定钉扎在主池上：非主库上下文里开启事务
+        // 必须明确报错，避免事务静默落在主库（与跨库执行的保护一致）。
+        let outcome = if let Some(control) = detect_transaction_control(sql, driver) {
+            if control == TransactionControlKind::Begin && !is_main_database {
+                Err(anyhow!(
+                    "事务固定在主池（{}）上，无法在数据库 {} 中开启事务；请切回主库后执行 BEGIN",
+                    state
+                        .config
+                        .current_database
+                        .as_deref()
+                        .or(state.config.database.as_deref())
+                        .unwrap_or("默认库"),
+                    database
+                ))
+            } else {
+                self.execute_transaction_control(&state, &pool, control, sql)
                     .await
             }
-            AnyPool::Postgres(pool) if is_main_database => {
-                self.execute_postgres(&state, &pool, connection_id, database, sql, true)
-                    .await
-            }
-            AnyPool::Postgres(_) => {
-                // 未提交事务固定在主池的物理连接上，无法跨到其他库执行：
-                // 必须明确报错，绝不能静默落到主库（那会改错库）
-                if state.transaction.lock().await.is_some() {
-                    Err(anyhow!(
-                        "当前连接存在未提交的事务，事务固定在主池（{}）上，无法在数据库 {} 执行；请先 COMMIT 或 ROLLBACK",
-                        state
-                            .config
-                            .current_database
-                            .as_deref()
-                            .or(state.config.database.as_deref())
-                            .unwrap_or("默认库"),
-                        database
-                    ))
-                } else {
-                    let target_pool = self.pg_pool_for(connection_id, database).await?;
-                    self.execute_postgres(&state, &target_pool, connection_id, database, sql, false)
+        } else {
+            match pool {
+                AnyPool::MySql(pool) => {
+                    self.execute_mysql(&state, &pool, connection_id, database, sql)
+                        .await
+                }
+                AnyPool::Postgres(pool) if is_main_database => {
+                    self.execute_postgres(&state, &pool, connection_id, database, sql, true)
+                        .await
+                }
+                AnyPool::Postgres(_) => {
+                    // 未提交事务固定在主池的物理连接上，无法跨到其他库执行：
+                    // 必须明确报错，绝不能静默落到主库（那会改错库）
+                    if state.transaction.lock().await.is_some() {
+                        Err(anyhow!(
+                            "当前连接存在未提交的事务，事务固定在主池（{}）上，无法在数据库 {} 执行；请先 COMMIT 或 ROLLBACK",
+                            state
+                                .config
+                                .current_database
+                                .as_deref()
+                                .or(state.config.database.as_deref())
+                                .unwrap_or("默认库"),
+                            database
+                        ))
+                    } else {
+                        let target_pool = self.pg_pool_for(connection_id, database).await?;
+                        self.execute_postgres(
+                            &state,
+                            &target_pool,
+                            connection_id,
+                            database,
+                            sql,
+                            false,
+                        )
+                        .await
+                    }
+                }
+                AnyPool::Sqlite(pool) => {
+                    // SQLite 单文件库：database 参数只是文件路径，无多库路由；
+                    // 沿用主池（连接时已按文件路径建立）
+                    self.execute_sqlite(&state, &pool, connection_id, database, sql)
                         .await
                 }
             }
-            AnyPool::Sqlite(pool) => {
-                // SQLite 单文件库：database 参数只是文件路径，无多库路由；
-                // 沿用主池（连接时已按文件路径建立）
-                self.execute_sqlite(&state, &pool, connection_id, database, sql)
-                    .await
-            }
         };
-        // 无论成功/失败/取消都要复位，否则取消请求会一直认为有在途查询
-        state.query_running.store(false, Ordering::SeqCst);
+        // 在途计数由查询票据的 Drop 递减（state 离开作用域时），无需手动复位
         let result = outcome?;
 
         // 结构变更成功后立刻失效元数据缓存，否则对象树/表结构会在 TTL（30s）内返回旧快照，
@@ -1084,6 +1431,10 @@ impl ConnectionManager {
         if txn_guard.is_none() && need_session && session_guard.is_none() {
             *session_guard = Some(pool.acquire().await.context("获取数据库连接失败")?);
         }
+
+        // 主体包进 async block：事务连接上的查询被取消/超时中断时（协议流被破坏），
+        // 必须在仍持有事务锁的当下丢弃事务，cancel_query 稍后拿锁时能看到一致的登记
+        let body = async {
         // 统一「固定单条物理连接」：事务进行中优先钉扎事务连接，否则为会话连接
         let mut session_conn: Option<&mut MySqlConnection> = match txn_guard.as_mut() {
             Some(txn) => Some(txn.as_mysql_connection()?),
@@ -1109,13 +1460,13 @@ impl ConnectionManager {
             let affected = match session_conn.as_mut() {
                 Some(c) => {
                     let fut = Executor::execute(&mut **c, modified_sql.as_str());
-                    run_query(fut, &conn.query_cancel, &conn.query_notify)
+                    run_query(fut, &conn.ticket)
                         .await?
                         .rows_affected()
                 }
                 None => {
                     let fut = sqlx::raw_sql(&modified_sql).execute(pool);
-                    run_query(fut, &conn.query_cancel, &conn.query_notify)
+                    run_query(fut, &conn.ticket)
                         .await?
                         .rows_affected()
                 }
@@ -1147,13 +1498,13 @@ impl ConnectionManager {
             let affected = match session_conn.as_mut() {
                 Some(c) => {
                     let fut = Executor::execute(&mut **c, modified_sql.as_str());
-                    run_query(fut, &conn.query_cancel, &conn.query_notify)
+                    run_query(fut, &conn.ticket)
                         .await?
                         .rows_affected()
                 }
                 None => {
                     let fut = sqlx::raw_sql(&modified_sql).execute(pool);
-                    run_query(fut, &conn.query_cancel, &conn.query_notify)
+                    run_query(fut, &conn.ticket)
                         .await?
                         .rows_affected()
                 }
@@ -1187,8 +1538,7 @@ impl ConnectionManager {
                 let stream = Executor::fetch_many(&mut **c, modified_sql.as_str());
                 run_query(
                     collect_mysql_rows(stream),
-                    &conn.query_cancel,
-                    &conn.query_notify,
+                    &conn.ticket,
                 )
                 .await?
             }
@@ -1196,8 +1546,7 @@ impl ConnectionManager {
                 let stream = Executor::fetch_many(pool, modified_sql.as_str());
                 run_query(
                     collect_mysql_rows(stream),
-                    &conn.query_cancel,
-                    &conn.query_notify,
+                    &conn.ticket,
                 )
                 .await?
             }
@@ -1213,11 +1562,11 @@ impl ConnectionManager {
                 let describe_result = match session_conn.as_mut() {
                     Some(c) => {
                         let fut = Executor::describe(&mut **c, modified_sql.as_str());
-                        run_query(fut, &conn.query_cancel, &conn.query_notify).await
+                        run_query(fut, &conn.ticket).await
                     }
                     None => {
                         let fut = Executor::describe(pool, modified_sql.as_str());
-                        run_query(fut, &conn.query_cancel, &conn.query_notify).await
+                        run_query(fut, &conn.ticket).await
                     }
                 };
                 describe_result
@@ -1323,6 +1672,17 @@ impl ConnectionManager {
             truncated,
             warning,
         })
+        };
+        let result = body.await;
+        // 事务连接上的查询被取消/超时中断：协议流未走完，连接不可复用，
+        // 事务只能丢弃（Drop 自动回滚）；登记丢弃代次供 cancel_query 回报前端。
+        if let Err(error) = &result {
+            if txn_guard.is_some() && is_connection_broken(error) {
+                txn_guard.take();
+                conn.ticket.mark_transaction_dropped();
+            }
+        }
+        result
     }
 
     /// PostgreSQL 执行路径
@@ -1387,6 +1747,10 @@ impl ConnectionManager {
                 temp_conn = Some(pool.acquire().await.context("获取数据库连接失败")?);
             }
         }
+
+        // 主体包进 async block：事务连接上的查询被取消/超时中断时（协议流被破坏），
+        // 必须在仍持有事务锁的当下丢弃事务，cancel_query 稍后拿锁时能看到一致的登记
+        let body = async {
         let pg_conn: &mut PgConnection = match txn_guard.as_mut() {
             Some(txn) => txn.as_pg_connection()?,
             None if pin_session => {
@@ -1409,7 +1773,7 @@ impl ConnectionManager {
         // DDL 与不带 RETURNING 的 DML：不需要结果集，直接取影响行数
         if is_ddl || (is_dml && !returns_rows) {
             let fut = Executor::execute(&mut *pg_conn, modified_sql.as_str());
-            let affected = run_query(fut, &conn.query_cancel, &conn.query_notify)
+            let affected = run_query(fut, &conn.ticket)
                 .await?
                 .rows_affected();
             let execution_time_ms = t_start.elapsed().as_millis() as u64;
@@ -1440,8 +1804,7 @@ impl ConnectionManager {
             let stream = Executor::fetch_many(&mut *pg_conn, modified_sql.as_str());
             run_query(
                 collect_pg_rows(stream),
-                &conn.query_cancel,
-                &conn.query_notify,
+                &conn.ticket,
             )
             .await?
         };
@@ -1454,7 +1817,7 @@ impl ConnectionManager {
             let columns: Vec<ColumnDefinition> = if parsed {
                 let prepared = {
                     let fut = Executor::prepare(&mut *pg_conn, modified_sql.as_str());
-                    run_query(fut, &conn.query_cancel, &conn.query_notify).await
+                    run_query(fut, &conn.ticket).await
                 };
                 prepared
                     .map(|stmt| {
@@ -1544,6 +1907,17 @@ impl ConnectionManager {
                 )
             }),
         })
+        };
+        let result = body.await;
+        // 事务连接上的查询被取消/超时中断：协议流未走完，连接不可复用，
+        // 事务只能丢弃（Drop 自动回滚）；登记丢弃代次供 cancel_query 回报前端。
+        if let Err(error) = &result {
+            if txn_guard.is_some() && is_connection_broken(error) {
+                txn_guard.take();
+                conn.ticket.mark_transaction_dropped();
+            }
+        }
+        result
     }
 
     /// SQLite 执行路径。
@@ -1590,6 +1964,10 @@ impl ConnectionManager {
         if txn_guard.is_none() {
             temp_conn = Some(pool.acquire().await.context("获取数据库连接失败")?);
         }
+
+        // 主体包进 async block：事务连接上的查询被取消/超时中断时（协议流被破坏），
+        // 必须在仍持有事务锁的当下丢弃事务，cancel_query 稍后拿锁时能看到一致的登记
+        let body = async {
         let sqlite_conn: &mut sqlx::SqliteConnection = match txn_guard.as_mut() {
             Some(txn) => txn.as_sqlite_connection()?,
             None => temp_conn
@@ -1602,7 +1980,7 @@ impl ConnectionManager {
         // SQL 编辑器的多语句走 raw_sql 汇总影响行数。
         if is_ddl || (is_dml && !returns_rows) {
             let fut = Executor::execute(sqlite_conn, modified_sql.as_str());
-            let affected = run_query(fut, &conn.query_cancel, &conn.query_notify)
+            let affected = run_query(fut, &conn.ticket)
                 .await?
                 .rows_affected();
             let execution_time_ms = t_start.elapsed().as_millis() as u64;
@@ -1633,8 +2011,7 @@ impl ConnectionManager {
             let stream = Executor::fetch_many(&mut *sqlite_conn, modified_sql.as_str());
             run_query(
                 collect_sqlite_rows(stream),
-                &conn.query_cancel,
-                &conn.query_notify,
+                &conn.ticket,
             )
             .await?
         };
@@ -1648,7 +2025,7 @@ impl ConnectionManager {
             let columns: Vec<ColumnDefinition> = if parsed {
                 let prepared = {
                     let fut = Executor::prepare(sqlite_conn, modified_sql.as_str());
-                    run_query(fut, &conn.query_cancel, &conn.query_notify).await
+                    run_query(fut, &conn.ticket).await
                 };
                 prepared
                     .map(|stmt| {
@@ -1732,6 +2109,137 @@ impl ConnectionManager {
                 )
             }),
         })
+        };
+        let result = body.await;
+        // 事务连接上的查询被取消/超时中断：协议流未走完，连接不可复用，
+        // 事务只能丢弃（Drop 自动回滚）；登记丢弃代次供 cancel_query 回报前端。
+        if let Err(error) = &result {
+            if txn_guard.is_some() && is_connection_broken(error) {
+                txn_guard.take();
+                conn.ticket.mark_transaction_dropped();
+            }
+        }
+        result
+    }
+
+    /// 执行裸事务控制语句并在会话上登记事务状态（H-03）。
+    ///
+    /// 与手动事务 API（`begin_transaction`/`commit_transaction`/`rollback_transaction`）
+    /// 复用同一个 `transaction` 槽位与锁：
+    /// - BEGIN：已有事务时明确报错（与手动 API 约定一致，绝不隐式提交用户数据）；
+    ///   否则从池中钉扎一条物理连接作为事务连接并登记，后续语句固定在其上执行。
+    /// - COMMIT / ROLLBACK：提交/回滚登记的事务并释放；无事务时沿用手动 API 的报错约定。
+    /// - SAVEPOINT 族：原样在事务连接上执行，不改变「事务进行中」状态；无事务时报错。
+    ///
+    /// 取消/超时同样生效：BEGIN 中断时尚未登记、无副作用；COMMIT/ROLLBACK 的 future
+    /// 被丢弃即随事务回滚；SAVEPOINT 中断说明事务连接协议流被破坏，事务只能丢弃。
+    async fn execute_transaction_control(
+        &self,
+        conn: &ExecState,
+        pool: &AnyPool,
+        control: TransactionControlKind,
+        sql: &str,
+    ) -> Result<QueryResult> {
+        let t_start = Instant::now();
+        let result: Result<QueryResult> = match control {
+            TransactionControlKind::Begin => {
+                let mut txn_guard = conn.transaction.lock().await;
+                if txn_guard.is_some() {
+                    return Err(anyhow!("事务已在进行中，请先提交或回滚"));
+                }
+                // 从池中钉扎一条物理连接开始事务；登记后 COMMIT/ROLLBACK 前的
+                // 所有语句都固定在该连接上执行（各驱动路径优先复用事务连接）
+                let txn = run_query(pool.begin(), &conn.ticket).await?;
+                *txn_guard = Some(txn);
+                Ok(Self::transaction_control_result(t_start))
+            }
+            TransactionControlKind::Commit => Self::finish_transaction(conn, t_start, true).await,
+            TransactionControlKind::Rollback => {
+                Self::finish_transaction(conn, t_start, false).await
+            }
+            TransactionControlKind::Savepoint => {
+                let mut txn_guard = conn.transaction.lock().await;
+                let Some(txn) = txn_guard.as_mut() else {
+                    return Err(anyhow!("没有正在进行的事务，SAVEPOINT 语句必须在事务内执行"));
+                };
+                let ticket = &conn.ticket;
+                let outcome = match txn {
+                    AnyTransaction::MySql(txn) => {
+                        run_query(Executor::execute(&mut **txn, sql), ticket)
+                            .await
+                            .map(|r| r.rows_affected())
+                    }
+                    AnyTransaction::Postgres(txn) => {
+                        run_query(Executor::execute(&mut **txn, sql), ticket)
+                            .await
+                            .map(|r| r.rows_affected())
+                    }
+                    AnyTransaction::Sqlite(txn) => {
+                        run_query(Executor::execute(&mut **txn, sql), ticket)
+                            .await
+                            .map(|r| r.rows_affected())
+                    }
+                };
+                match outcome {
+                    Ok(affected) => {
+                        let mut result = Self::transaction_control_result(t_start);
+                        result.rows_affected = Some(affected);
+                        Ok(result)
+                    }
+                    Err(error) => {
+                        // SAVEPOINT 在事务连接上被中断：协议流被破坏，事务只能丢弃
+                        if is_connection_broken(&error) {
+                            txn_guard.take();
+                            ticket.mark_transaction_dropped();
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        };
+        result
+    }
+
+    /// 提交/回滚登记的事务并释放事务连接；被取消中断时事务随 future 一起回滚
+    async fn finish_transaction(
+        conn: &ExecState,
+        t_start: Instant,
+        commit: bool,
+    ) -> Result<QueryResult> {
+        let mut txn_guard = conn.transaction.lock().await;
+        let txn = txn_guard
+            .take()
+            .ok_or_else(|| anyhow!("没有正在进行的事务"))?;
+        let ticket = &conn.ticket;
+        let outcome = if commit {
+            run_query(async { txn.commit().await }, ticket).await
+        } else {
+            run_query(async { txn.rollback().await }, ticket).await
+        };
+        match outcome {
+            Ok(()) => Ok(Self::transaction_control_result(t_start)),
+            Err(error) => {
+                // COMMIT/ROLLBACK 的 future 被丢弃：事务连接协议流被破坏，
+                // 事务已随 future 丢弃（自动回滚），登记代次供 cancel_query 回报。
+                if is_connection_broken(&error) {
+                    ticket.mark_transaction_dropped();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// 事务控制语句的空结果（无结果集）
+    fn transaction_control_result(t_start: Instant) -> QueryResult {
+        QueryResult {
+            columns: vec![],
+            rows: vec![],
+            execution_time_ms: t_start.elapsed().as_millis() as u64,
+            rows_affected: Some(0),
+            rows_returned: 0,
+            truncated: false,
+            warning: None,
+        }
     }
 
     /// 在一个事务中批量执行表数据变更（UPDATE/INSERT/DELETE）。
@@ -1852,21 +2360,14 @@ impl ConnectionManager {
         })
     }
 
-    /// 取出连接级的取消/超时句柄，供 `execute` 之外的独立查询（表浏览、导出）共用，
+    /// 取出连接级的查询登记条目，供 `execute` 之外的独立查询（表浏览、导出）登记代次，
     /// 让前端「取消查询」与统一的超时兜底对这些查询同样生效。
-    async fn exec_handles(
-        &self,
-        connection_id: &str,
-    ) -> Result<(Arc<AtomicBool>, Arc<Notify>, Arc<AtomicBool>)> {
+    async fn exec_registration(&self, connection_id: &str) -> Result<Arc<QueryRegistration>> {
         let connections = self.connections.read().await;
-        let conn = connections
+        connections
             .get(connection_id)
             .ok_or_else(|| anyhow!("连接不存在: {}", connection_id))?;
-        Ok((
-            conn.query_cancel.clone(),
-            conn.query_notify.clone(),
-            conn.query_running.clone(),
-        ))
+        Ok(query_registration(connection_id))
     }
 
     /// 查询表数据
@@ -1898,23 +2399,15 @@ impl ConnectionManager {
         }
 
         // 表浏览的分页查询与 COUNT 同样受超时/取消约束（大表 COUNT 可能很慢）
-        let (query_cancel, query_notify, query_running) = self.exec_handles(connection_id).await?;
-        let _run_guard = QueryRunGuard::start(&query_cancel, &query_running);
+        let registration = self.exec_registration(connection_id).await?;
+        let ticket = QueryTicket::register(&registration);
 
         // PG 的数据库在连接时固定，浏览非默认库需切到该库的连接池；
         // 树中非 public schema 的对象以 schema.table 展示，这里拆分出真实 schema 与表名
         if driver == DriverKind::Postgres {
             let pool = self.pg_pool_for(connection_id, database).await?;
             let (schema, table_name) = Self::split_pg_table_ref(table);
-            return Self::query_table_postgres(
-                &pool,
-                &schema,
-                &table_name,
-                &request,
-                &query_cancel,
-                &query_notify,
-            )
-            .await;
+            return Self::query_table_postgres(&pool, &schema, &table_name, &request, &ticket).await;
         }
 
         // SQLite：database 是文件路径，表名不带库前缀，直接从主池浏览
@@ -1931,8 +2424,7 @@ impl ConnectionManager {
             };
             return match pool {
                 AnyPool::Sqlite(pool) => {
-                    Self::query_table_sqlite(&pool, table, &request, &query_cancel, &query_notify)
-                        .await
+                    Self::query_table_sqlite(&pool, table, &request, &ticket).await
                 }
                 _ => Err(anyhow!("连接不可用: 驱动与池不匹配")),
             };
@@ -2001,8 +2493,7 @@ impl ConnectionManager {
                         .bind(database)
                         .bind(table)
                         .fetch_all(&pool),
-                        &query_cancel,
-                        &query_notify,
+                        &ticket,
                     ),
                     run_query(
                         sqlx::query_as::<_, (String, String)>(
@@ -2013,8 +2504,7 @@ impl ConnectionManager {
                         .bind(database)
                         .bind(table)
                         .fetch_all(&pool),
-                        &query_cancel,
-                        &query_notify,
+                        &ticket,
                     ),
                 );
                 // 两者均沿用原有的容错语义（失败视为空，不阻塞浏览）
@@ -2140,8 +2630,7 @@ impl ConnectionManager {
         let mut tx = pool.begin().await?;
         let result = run_query(
             sqlx::query(&sql).fetch_all(&mut *tx),
-            &query_cancel,
-            &query_notify,
+            &ticket,
         )
         .await?;
 
@@ -2156,8 +2645,7 @@ impl ConnectionManager {
             );
             run_query(
                 sqlx::query_scalar(&count_sql).fetch_one(&mut *tx),
-                &query_cancel,
-                &query_notify,
+                &ticket,
             )
             .await?
         };
@@ -2261,8 +2749,7 @@ impl ConnectionManager {
         pool: &sqlx::SqlitePool,
         table: &str,
         request: &DataQueryRequest,
-        query_cancel: &AtomicBool,
-        query_notify: &Notify,
+        ticket: &QueryTicket,
     ) -> Result<DataQueryResponse> {
         let start = Instant::now();
 
@@ -2280,8 +2767,7 @@ impl ConnectionManager {
                     Ok((name, col_type, pk))
                 })
                 .fetch_all(pool),
-            query_cancel,
-            query_notify,
+            ticket,
         )
         .await
         .unwrap_or_default();
@@ -2403,23 +2889,13 @@ impl ConnectionManager {
 
         // 数据与总数放在同一事务里（SQLite 隐式事务即满足一致性读取）
         let mut tx = pool.begin().await?;
-        let result = run_query(
-            sqlx::query(&sql).fetch_all(&mut *tx),
-            query_cancel,
-            query_notify,
-        )
-        .await?;
+        let result = run_query(sqlx::query(&sql).fetch_all(&mut *tx), ticket).await?;
 
         let total_count: i64 = if use_cursor {
             0
         } else {
             let count_sql = format!("SELECT COUNT(*) FROM {}{}", qualified, where_clause);
-            run_query(
-                sqlx::query_scalar(&count_sql).fetch_one(&mut *tx),
-                query_cancel,
-                query_notify,
-            )
-            .await?
+            run_query(sqlx::query_scalar(&count_sql).fetch_one(&mut *tx), ticket).await?
         };
         tx.commit().await?;
 
@@ -2524,8 +3000,7 @@ impl ConnectionManager {
         schema: &str,
         table: &str,
         request: &DataQueryRequest,
-        query_cancel: &AtomicBool,
-        query_notify: &Notify,
+        ticket: &QueryTicket,
     ) -> Result<DataQueryResponse> {
         let start = Instant::now();
 
@@ -2544,8 +3019,7 @@ impl ConnectionManager {
             .bind(schema)
             .bind(table)
             .fetch_all(pool),
-            query_cancel,
-            query_notify,
+            ticket,
         )
         .await
         .map(|v| v.into_iter().map(|(name,)| name).collect())
@@ -2571,8 +3045,7 @@ impl ConnectionManager {
             .bind(schema)
             .bind(table)
             .fetch_all(pool),
-            query_cancel,
-            query_notify,
+            ticket,
         )
         .await
         .unwrap_or_default();
@@ -2694,28 +3167,17 @@ impl ConnectionManager {
         let mut tx = pool.begin().await?;
         run_query(
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx),
-            query_cancel,
-            query_notify,
+            ticket,
         )
         .await?;
-        let result = run_query(
-            sqlx::query(&sql).fetch_all(&mut *tx),
-            query_cancel,
-            query_notify,
-        )
-        .await?;
+        let result = run_query(sqlx::query(&sql).fetch_all(&mut *tx), ticket).await?;
 
         // 游标翻页不重复执行 COUNT：千万行表的 COUNT 同样昂贵，总数由前端沿用首页结果。
         let total_count: i64 = if use_cursor {
             0
         } else {
             let count_sql = format!("SELECT COUNT(*) FROM {}{}", qualified, where_clause);
-            run_query(
-                sqlx::query_scalar(&count_sql).fetch_one(&mut *tx),
-                query_cancel,
-                query_notify,
-            )
-            .await?
+            run_query(sqlx::query_scalar(&count_sql).fetch_one(&mut *tx), ticket).await?
         };
         tx.commit().await?;
 
@@ -2814,36 +3276,50 @@ impl ConnectionManager {
 
     /// 取消当前连接上正在执行的查询，返回是否因此丢弃了进行中的事务（已回滚）。
     ///
-    /// 置位取消标志并唤醒等待中的执行：执行中的查询丢弃其 future，物理连接关闭、
-    /// 服务端查询随客户端断开而终止。仅在确有在途查询时才会丢弃进行中的事务
-    /// （Drop 自动回滚），避免留下一条已不可用的事务连接；无在途查询时不碰事务。
+    /// 取消按代次归属（H-04）：推进取消水位并唤醒执行方，只有水位之前发起的
+    /// 在途查询会被终止；之后发起的查询拿到更高代次，不受本次取消影响。
+    /// 仅在确有在途查询时才推进水位，避免误杀下一次查询。
     pub async fn cancel_query(&self, connection_id: &str) -> Result<bool> {
         let connections = self.connections.read().await;
         let conn = connections
             .get(connection_id)
             .ok_or_else(|| anyhow!("连接不存在: {}", connection_id))?;
+        let registration = query_registration(connection_id);
 
-        // 没有在途查询时不置位、也不碰事务：否则会误杀下一次查询或静默回滚用户事务
-        if !conn.query_running.load(Ordering::SeqCst) {
-            return Ok(false);
+        // 空闲判定与水位推进必须原子（审查遗留 R1-2）：观察 running 与推进水位
+        // 之间若有查询恰好注册/完成，判定会不一致。执行方先登记票据（running+1）
+        // 再抢事务锁、执行期间一直持锁，因此「持锁复核 running==0」可断定此刻
+        // 确无已登记的在途查询，空闲判定在该点线性化——复核之后才注册的查询
+        // 拿到不低于水位的代次，本就不受本次取消影响。try_lock 不等待：锁被
+        // 占用（恰有查询注册或在执行）绝不阻塞在慢查询上，按有在途查询继续取消。
+        if registration.running.load(Ordering::SeqCst) == 0 {
+            let confirmed_idle = match conn.transaction.try_lock() {
+                // 持锁复核：锁空闲时再读一次在途计数，仍为 0 才真正按空闲处理
+                Ok(_guard) => registration.running.load(Ordering::SeqCst) == 0,
+                Err(_) => false,
+            };
+            if confirmed_idle {
+                return Ok(false);
+            }
         }
 
-        // 必须先置位并唤醒，再去抢事务锁：查询执行期间持有同一把锁，
-        // 先抢锁会让取消请求一直阻塞到查询自然结束，取消形同失效。
-        conn.query_cancel.store(true, Ordering::SeqCst);
-        conn.query_notify.notify_waiters();
+        // 记录本次取消前的水位：执行路径登记的「事务被丢弃代次」只有不早于它
+        // 才属于本次取消（更早的代次属于上一次取消的遗留记录）
+        let previous_watermark = registration.cancel_watermark.load(Ordering::SeqCst);
 
-        // 置位后执行方会立即丢弃查询 future 并释放锁，此处的等待是毫秒级的。
-        // 事务连接协议流已被破坏，只能丢弃事务（自动回滚）；通过返回值告知前端，
-        // 避免界面仍显示「事务活跃」却已无事务可提交。
-        let mut txn_guard = conn.transaction.lock().await;
-        let rolled_back = if txn_guard.is_some() {
-            *txn_guard = None;
-            true
-        } else {
-            false
-        };
-        Ok(rolled_back)
+        // 必须先推进水位并唤醒，再去抢事务锁：查询执行期间持有同一把锁，
+        // 先抢锁会让取消请求一直阻塞到查询自然结束，取消形同失效。
+        // 此处与上面的观察同处一个同步块（无 await），线程级竞态由代次语义兜底。
+        registration.cancel_all_in_flight();
+
+        // 在途执行方处理取消（丢弃查询 future，事务连接被中断时先丢弃事务并
+        // 登记丢弃代次）后会释放事务锁；等锁只为与该处理同步，锁本身无需持有。
+        drop(conn.transaction.lock().await);
+
+        // 消费式读取（swap 清零）：同一条丢弃记录只回报一次，残留记录不会再让
+        // 下一次取消误报；登记侧也只在确因取消水位中断时登记（超时等其他中断
+        // 各自直接报错，见 mark_transaction_dropped）。
+        Ok(registration.take_transaction_dropped(previous_watermark))
     }
 
     /// 流式导出表数据到文件（CSV / SQL / JSON）
@@ -2901,8 +3377,9 @@ impl ConnectionManager {
             .map_err(|e| anyhow!("获取数据库连接失败: {}", e))?;
 
         // 整表导出可能很久：给更宽松的超时上限，同时允许前端取消
-        let (query_cancel, query_notify, query_running) = self.exec_handles(connection_id).await?;
-        let _run_guard = QueryRunGuard::start(&query_cancel, &query_running);
+        //（登记查询代次：取消按代次判定，不会误伤之后发起的查询）
+        let registration = self.exec_registration(connection_id).await?;
+        let ticket = QueryTicket::register(&registration);
 
         // 使用当前数据库 - USE 语句不支持预处理协议
         let use_db = format!("USE `{}`", database);
@@ -2922,7 +3399,7 @@ impl ConnectionManager {
             DriverKind::MySql,
         );
 
-        stream_table_rows(&mut conn, &query_cancel, &query_notify, table, |row| {
+        stream_table_rows(&mut conn, &ticket, table, |row| {
             sink.write_row(row)
         })
         .await?;
@@ -3024,10 +3501,11 @@ impl ConnectionManager {
             .await
             .map_err(|e| anyhow!("切换数据库失败: {}", e))?;
 
-        let (query_cancel, query_notify, query_running) = self.exec_handles(connection_id).await?;
-        let _run_guard = QueryRunGuard::start(&query_cancel, &query_running);
+        // 流式导出同样登记查询代次，让「取消查询」按代次只中断本次导出
+        let registration = self.exec_registration(connection_id).await?;
+        let ticket = QueryTicket::register(&registration);
 
-        stream_table_rows(&mut conn, &query_cancel, &query_notify, table, &mut on_row).await
+        stream_table_rows(&mut conn, &ticket, table, &mut on_row).await
     }
 
     /// PG 版流式遍历整表，供 Excel 导出使用；调用方需按连接驱动选择本方法。
@@ -3050,10 +3528,11 @@ impl ConnectionManager {
             .await
             .map_err(|e| anyhow!("获取数据库连接失败: {}", e))?;
 
-        let (query_cancel, query_notify, query_running) = self.exec_handles(connection_id).await?;
-        let _run_guard = QueryRunGuard::start(&query_cancel, &query_running);
+        // 流式导出同样登记查询代次，让「取消查询」按代次只中断本次导出
+        let registration = self.exec_registration(connection_id).await?;
+        let ticket = QueryTicket::register(&registration);
 
-        stream_pg_table_rows(&mut conn, &query_cancel, &query_notify, table, &mut on_row).await
+        stream_pg_table_rows(&mut conn, &ticket, table, &mut on_row).await
     }
 
     /// 流式遍历 SQLite 整表并逐行回调（Excel 导出用），语义与 PG 版一致。
@@ -3074,10 +3553,11 @@ impl ConnectionManager {
             .await
             .map_err(|e| anyhow!("获取数据库连接失败: {}", e))?;
 
-        let (query_cancel, query_notify, query_running) = self.exec_handles(connection_id).await?;
-        let _run_guard = QueryRunGuard::start(&query_cancel, &query_running);
+        // 流式导出同样登记查询代次，让「取消查询」按代次只中断本次导出
+        let registration = self.exec_registration(connection_id).await?;
+        let ticket = QueryTicket::register(&registration);
 
-        stream_sqlite_table_rows(&mut conn, &query_cancel, &query_notify, table, &mut on_row).await
+        stream_sqlite_table_rows(&mut conn, &ticket, table, &mut on_row).await
     }
 
     /// PG 版整表导出：表名按 `schema.table` 展示名加双引号，字面量按 PG 语法生成。
@@ -3095,8 +3575,10 @@ impl ConnectionManager {
             .await
             .map_err(|e| anyhow!("获取数据库连接失败: {}", e))?;
 
-        let (query_cancel, query_notify, query_running) = self.exec_handles(connection_id).await?;
-        let _run_guard = QueryRunGuard::start(&query_cancel, &query_running);
+        // 整表导出可能很久：给更宽松的超时上限，同时允许前端取消
+        //（登记查询代次：取消按代次判定，不会误伤之后发起的查询）
+        let registration = self.exec_registration(connection_id).await?;
+        let ticket = QueryTicket::register(&registration);
 
         let file = std::fs::File::create(path).map_err(|e| anyhow!("创建导出文件失败: {}", e))?;
         let columns = export_columns_pg(&mut conn, table).await;
@@ -3108,7 +3590,7 @@ impl ConnectionManager {
             DriverKind::Postgres,
         );
 
-        stream_pg_table_rows(&mut conn, &query_cancel, &query_notify, table, |row| {
+        stream_pg_table_rows(&mut conn, &ticket, table, |row| {
             sink.write_pg_row(row)
         })
         .await?;
@@ -3131,8 +3613,10 @@ impl ConnectionManager {
             .await
             .map_err(|e| anyhow!("获取数据库连接失败: {}", e))?;
 
-        let (query_cancel, query_notify, query_running) = self.exec_handles(connection_id).await?;
-        let _run_guard = QueryRunGuard::start(&query_cancel, &query_running);
+        // 整表导出可能很久：给更宽松的超时上限，同时允许前端取消
+        //（登记查询代次：取消按代次判定，不会误伤之后发起的查询）
+        let registration = self.exec_registration(connection_id).await?;
+        let ticket = QueryTicket::register(&registration);
 
         let file = std::fs::File::create(path).map_err(|e| anyhow!("创建导出文件失败: {}", e))?;
         let columns = export_columns_sqlite(&mut conn, table).await;
@@ -3144,7 +3628,7 @@ impl ConnectionManager {
             DriverKind::Sqlite,
         );
 
-        stream_sqlite_table_rows(&mut conn, &query_cancel, &query_notify, table, |row| {
+        stream_sqlite_table_rows(&mut conn, &ticket, table, |row| {
             sink.write_sqlite_row(row)
         })
         .await?;
@@ -4002,11 +4486,10 @@ async fn export_columns_sqlite(
         .collect()
 }
 
-/// SQLite 版逐行流式读取整表；取消标志与导出超时的语义与 PG 版一致。
+/// SQLite 版逐行流式读取整表；取消代次与导出超时的语义与 PG 版一致。
 async fn stream_sqlite_table_rows<F>(
     conn: &mut sqlx::SqliteConnection,
-    query_cancel: &AtomicBool,
-    query_notify: &Notify,
+    ticket: &QueryTicket,
     table: &str,
     mut on_row: F,
 ) -> Result<u64>
@@ -4019,21 +4502,25 @@ where
     let mut count = 0u64;
 
     loop {
-        if query_cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("查询已被用户取消"));
+        if ticket.is_cancelled() {
+            return Err(QueryAborted::interrupted().into());
         }
         if Instant::now() >= deadline {
-            return Err(anyhow!(
-                "导出超过 {} 分钟，已终止；请缩小数据范围后重试",
-                MAX_EXPORT_DURATION.as_secs() / 60
-            ));
+            return Err(QueryAborted::with_message(
+                format!(
+                    "导出超过 {} 分钟，已终止；请缩小数据范围后重试",
+                    MAX_EXPORT_DURATION.as_secs() / 60
+                ),
+                true,
+            )
+            .into());
         }
 
         let next = tokio::select! {
             item = rows.try_next() => item
                 .map_err(|e| anyhow!("查询失败: {}", crate::error::translate(&e)))?,
-            // 通知可能早于本轮检查到达，下一轮由 cancel 标志兜住
-            _ = query_notify.notified() => continue,
+            // 通知可能早于本轮检查到达，下一轮由取消水位兜住
+            _ = ticket.notify().notified() => continue,
             _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
         };
 
@@ -4049,11 +4536,10 @@ where
     Ok(count)
 }
 
-/// PG 版逐行流式读取整表；取消标志与导出超时的语义与 MySQL 版一致。
+/// PG 版逐行流式读取整表；取消代次与导出超时的语义与 MySQL 版一致。
 async fn stream_pg_table_rows<F>(
     conn: &mut PgConnection,
-    query_cancel: &AtomicBool,
-    query_notify: &Notify,
+    ticket: &QueryTicket,
     table: &str,
     mut on_row: F,
 ) -> Result<u64>
@@ -4066,21 +4552,25 @@ where
     let mut count = 0u64;
 
     loop {
-        if query_cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("查询已被用户取消"));
+        if ticket.is_cancelled() {
+            return Err(QueryAborted::interrupted().into());
         }
         if Instant::now() >= deadline {
-            return Err(anyhow!(
-                "导出超过 {} 分钟，已终止；请缩小数据范围后重试",
-                MAX_EXPORT_DURATION.as_secs() / 60
-            ));
+            return Err(QueryAborted::with_message(
+                format!(
+                    "导出超过 {} 分钟，已终止；请缩小数据范围后重试",
+                    MAX_EXPORT_DURATION.as_secs() / 60
+                ),
+                true,
+            )
+            .into());
         }
 
         let next = tokio::select! {
             item = rows.try_next() => item
                 .map_err(|e| anyhow!("查询失败: {}", crate::error::translate(&e)))?,
-            // 通知可能早于本轮检查到达，下一轮由 cancel 标志兜住
-            _ = query_notify.notified() => continue,
+            // 通知可能早于本轮检查到达，下一轮由取消水位兜住
+            _ = ticket.notify().notified() => continue,
             _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
         };
 
@@ -4098,12 +4588,11 @@ where
 
 /// 逐行流式读取整表，每读一行调用一次 `on_row`。
 ///
-/// 内存占用与表大小无关；每轮都检查取消标志与导出超时上限，
+/// 内存占用与表大小无关；每轮都检查取消代次与导出超时上限，
 /// 以便用户在千万行表上也能及时中断。
 async fn stream_table_rows<F>(
     conn: &mut MySqlConnection,
-    query_cancel: &AtomicBool,
-    query_notify: &Notify,
+    ticket: &QueryTicket,
     table: &str,
     mut on_row: F,
 ) -> Result<u64>
@@ -4116,20 +4605,24 @@ where
     let mut count = 0u64;
 
     loop {
-        if query_cancel.load(Ordering::SeqCst) {
-            return Err(anyhow!("查询已被用户取消"));
+        if ticket.is_cancelled() {
+            return Err(QueryAborted::interrupted().into());
         }
         if Instant::now() >= deadline {
-            return Err(anyhow!(
-                "导出超过 {} 分钟，已终止；请缩小数据范围后重试",
-                MAX_EXPORT_DURATION.as_secs() / 60
-            ));
+            return Err(QueryAborted::with_message(
+                format!(
+                    "导出超过 {} 分钟，已终止；请缩小数据范围后重试",
+                    MAX_EXPORT_DURATION.as_secs() / 60
+                ),
+                true,
+            )
+            .into());
         }
 
         let next = tokio::select! {
             item = rows.try_next() => item.map_err(|e| anyhow!("查询失败: {}", e))?,
-            // 通知可能早于本轮检查到达，下一轮由 cancel 标志兜住
-            _ = query_notify.notified() => continue,
+            // 通知可能早于本轮检查到达，下一轮由取消水位兜住
+            _ = ticket.notify().notified() => continue,
             _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
         };
 
@@ -4510,6 +5003,653 @@ mod tests {
         assert!(pg_needs_target_pool("postgres", None, None));
     }
 
+    // -------------------------------------------------------------------------
+    // H-04 查询代次方案：QueryRegistration / QueryTicket / cancel 水位判定。
+    // 全部为纯逻辑单测，不连接真实数据库。
+    // -------------------------------------------------------------------------
+
+    /// QueryTicket::register：分配单调递增代次并递增在途计数，
+    /// 首个查询把旧 `query_running` 布尔标志置为 true（镜像语义保持不变）。
+    #[test]
+    fn query_ticket_register_counts_running_and_mirrors_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let reg = Arc::new(QueryRegistration::new(Some(flag.clone())));
+        assert_eq!(reg.next_generation.load(Ordering::SeqCst), 1);
+
+        let first = QueryTicket::register(&reg);
+        assert_eq!(first.generation, 1, "代次从 1 开始单调递增");
+        assert!(flag.load(Ordering::SeqCst), "0→非0 转换点应置位运行标志");
+
+        let second = QueryTicket::register(&reg);
+        assert_eq!(second.generation, 2, "并发查询各拿一个独立代次");
+        assert_eq!(reg.running.load(Ordering::SeqCst), 2, "在途计数随登记递增");
+        assert_eq!(reg.next_generation.load(Ordering::SeqCst), 3);
+        assert!(flag.load(Ordering::SeqCst), "仍非零时标志保持 true");
+    }
+
+    /// QueryTicket Drop：递减在途计数、绝不互相清零；计数归 0 的转换点才复位运行标志。
+    #[test]
+    fn query_ticket_drop_decrements_running_and_resets_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let reg = Arc::new(QueryRegistration::new(Some(flag.clone())));
+        let first = QueryTicket::register(&reg);
+        let second = QueryTicket::register(&reg);
+
+        drop(first);
+        assert_eq!(reg.running.load(Ordering::SeqCst), 1, "只递减自己的份额");
+        assert!(flag.load(Ordering::SeqCst), "兄弟查询仍在途，标志不得被清零");
+
+        drop(second);
+        assert_eq!(reg.running.load(Ordering::SeqCst), 0);
+        assert!(!flag.load(Ordering::SeqCst), "归 0 转换点复位运行标志");
+    }
+
+    /// 并发查询先完成的一方只递减计数，不得让另一方失去取消资格（H-04 修复的核心缺陷）。
+    #[test]
+    fn query_ticket_keeps_cancel_eligibility_after_sibling_completes() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let finished = QueryTicket::register(&reg);
+        let slow = QueryTicket::register(&reg);
+
+        drop(finished);
+        assert_eq!(reg.running.load(Ordering::SeqCst), 1);
+        assert!(!slow.is_cancelled());
+
+        // 兄弟查询结束后发起的取消仍要终止慢查询
+        reg.cancel_all_in_flight();
+        assert!(slow.is_cancelled(), "先完成的查询不得清掉后者的取消资格");
+    }
+
+    /// is_cancelled 水位判定：水位之前登记的在途查询被判取消，之后登记的更高代次不受影响。
+    #[test]
+    fn query_ticket_is_cancelled_only_before_watermark() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let inflight = QueryTicket::register(&reg);
+        assert!(!inflight.is_cancelled(), "水位为 0 表示从未取消");
+
+        reg.cancel_all_in_flight();
+        assert!(inflight.is_cancelled(), "登记早于水位的在途查询应被判取消");
+
+        let later = QueryTicket::register(&reg);
+        assert!(!later.is_cancelled(), "取消之后登记的查询代次不低于水位");
+        assert_eq!(reg.cancel_watermark.load(Ordering::SeqCst), 2, "水位推进到发起时的 next_generation");
+        assert_eq!(later.generation, 2);
+    }
+
+    /// cancel 水位判定：取消后开始的新查询不被误判取消；新查询同样能被下一次取消终止。
+    #[test]
+    fn cancel_watermark_spares_queries_registered_after_cancel() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let old = QueryTicket::register(&reg);
+        reg.cancel_all_in_flight();
+        assert!(old.is_cancelled());
+
+        let fresh = QueryTicket::register(&reg);
+        assert!(!fresh.is_cancelled(), "新查询不应被上一次取消误杀");
+
+        reg.cancel_all_in_flight();
+        assert!(fresh.is_cancelled(), "新查询要能被后续的取消请求终止");
+    }
+
+    /// transaction_dropped_generation：仅确因取消水位中断的查询才登记自身代次
+    /// 供 cancel_query 回报前端。超时等其他中断同样会丢弃事务并各自直接报错，
+    /// 不登记——否则残留记录会让下一次 cancel_query 误报「取消导致事务回滚」。
+    #[test]
+    fn transaction_dropped_generation_only_records_cancelled_tickets() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        assert_eq!(reg.transaction_dropped_generation.load(Ordering::SeqCst), 0);
+
+        // 票据未被取消水位终止（超时/导出超时等路径）：不得登记
+        let timeout_like = QueryTicket::register(&reg);
+        timeout_like.mark_transaction_dropped();
+        assert_eq!(
+            reg.transaction_dropped_generation.load(Ordering::SeqCst),
+            0,
+            "非取消中断不得登记丢弃代次"
+        );
+
+        // 被取消水位终止后登记：记录查询自身代次
+        reg.cancel_all_in_flight();
+        timeout_like.mark_transaction_dropped();
+        assert_eq!(
+            reg.transaction_dropped_generation.load(Ordering::SeqCst),
+            timeout_like.generation,
+            "确因取消中断的查询应记录自身代次"
+        );
+
+        // 再次登记时覆盖为最新代次（先登记新票据，再推进水位使其被终止）
+        let second = QueryTicket::register(&reg);
+        reg.cancel_all_in_flight();
+        second.mark_transaction_dropped();
+        assert_eq!(
+            reg.transaction_dropped_generation.load(Ordering::SeqCst),
+            second.generation,
+            "再次登记时覆盖为最新代次"
+        );
+    }
+
+    /// take_transaction_dropped 消费语义（审查遗留 R1-2 误报回归）：丢弃记录
+    /// 报告一次即清零，同一条记录绝不再触发第二次报告。
+    #[test]
+    fn take_transaction_dropped_reports_once_and_consumes() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let ticket = QueryTicket::register(&reg);
+        reg.cancel_all_in_flight();
+        ticket.mark_transaction_dropped();
+
+        assert!(
+            reg.take_transaction_dropped(0),
+            "本次取消导致的会话事务丢弃应报告一次"
+        );
+        assert_eq!(
+            reg.transaction_dropped_generation.load(Ordering::SeqCst),
+            0,
+            "消费即清零"
+        );
+        assert!(
+            !reg.take_transaction_dropped(0),
+            "同一条记录只回报一次，不得让下一次取消误报"
+        );
+    }
+
+    /// take_transaction_dropped 水位守卫：低于本次取消前水位的遗留记录（上一次
+    /// 取消的丢弃）不属于本次取消，不报告，且同样被消费清零。
+    #[test]
+    fn take_transaction_dropped_ignores_stale_records_below_previous_watermark() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let first = QueryTicket::register(&reg);
+        reg.cancel_all_in_flight(); // 第一次取消：水位推进，first 被终止
+        first.mark_transaction_dropped();
+
+        reg.cancel_all_in_flight(); // 之后的取消：水位不低于遗留记录 gen
+        assert!(
+            !reg.take_transaction_dropped(
+                reg.cancel_watermark.load(Ordering::SeqCst)
+            ),
+            "低于本次取消前水位的遗留记录不属于本次取消"
+        );
+        assert_eq!(
+            reg.transaction_dropped_generation.load(Ordering::SeqCst),
+            0,
+            "不报告也要消费清零"
+        );
+    }
+
+    /// cancel_connection_queries：仅在确有在途查询时推进水位并回报 true；
+    /// 空闲时不推进水位，避免误杀下一次查询（与 cancel_query 的空闲短路语义一致）。
+    #[test]
+    fn cancel_connection_queries_only_advances_watermark_with_running_queries() {
+        let id = format!("h04-cancel-{}", std::process::id());
+        reset_query_registration(&id);
+
+        // 空闲：不推进水位
+        assert!(!cancel_connection_queries(&id), "无在途查询应返回 false");
+        let reg = query_registration(&id);
+        assert_eq!(reg.cancel_watermark.load(Ordering::SeqCst), 0);
+
+        // 有在途查询：推进水位并终止该查询
+        let inflight = QueryTicket::register(&reg);
+        assert!(cancel_connection_queries(&id), "有在途查询应返回 true");
+        assert!(inflight.is_cancelled(), "在途查询应被水位判定取消");
+        assert!(reg.cancel_watermark.load(Ordering::SeqCst) > 0);
+        drop(inflight);
+
+        // 再次取消时已空闲：水位不得推进，下一次查询不被误杀
+        let watermark = reg.cancel_watermark.load(Ordering::SeqCst);
+        assert!(!cancel_connection_queries(&id));
+        assert_eq!(reg.cancel_watermark.load(Ordering::SeqCst), watermark);
+        let next = QueryTicket::register(&reg);
+        assert!(!next.is_cancelled());
+
+        reset_query_registration(&id);
+    }
+
+    // -------------------------------------------------------------------------
+    // 审查遗留 R1-2：cancel_query 空闲判定原子化 + 事务丢弃代次消费语义（端到端）。
+    // -------------------------------------------------------------------------
+
+    /// 构造仅登记连接表条目的空连接（pool 为 None：cancel_query 不触碰池），
+    /// 供 cancel_query 端到端单测，不依赖真实数据库。
+    async fn manager_with_idle_connection(id: &str) -> ConnectionManager {
+        use super::super::manager::ManagedConnection;
+
+        let manager = ConnectionManager::new();
+        let managed = ManagedConnection {
+            config: ConnectionConfig {
+                id: id.to_string(),
+                name: id.to_string(),
+                driver: DriverKind::MySql,
+                host: "localhost".to_string(),
+                port: 3306,
+                database: None,
+                username: "test".to_string(),
+                password: String::new(),
+                pool_config: PoolConfig::default(),
+                ssl_config: SslConfig::default(),
+                safety_mode: SafetyMode::Off,
+            },
+            pool: None,
+            current_database: None,
+            state: ConnectionState::Connected,
+            connected_at: Some(Instant::now()),
+            last_error: None,
+            heartbeat_handle: None,
+            transaction: Arc::new(Mutex::new(None)),
+            query_cancel: Arc::new(AtomicBool::new(false)),
+            query_notify: Arc::new(Notify::new()),
+            query_running: Arc::new(AtomicBool::new(false)),
+            session: Arc::new(Mutex::new(None)),
+            pg_session: Arc::new(Mutex::new(None)),
+            metadata_cache: Arc::new(Mutex::new(HashMap::new())),
+            tunnel: None,
+            tls_disabled: false,
+        };
+        manager
+            .connections
+            .write()
+            .await
+            .insert(id.to_string(), managed);
+        manager
+    }
+
+    /// cancel_query 空闲短路：无在途查询时不推进水位，直接返回 false（空闲用户
+    /// 事务绝不因取消被回滚）；空闲判定经持锁复核后线性化生效。
+    #[tokio::test]
+    async fn cancel_query_on_idle_connection_returns_false_without_advancing_watermark() {
+        let id = format!("r12-cancel-idle-{}", std::process::id());
+        reset_query_registration(&id);
+        let manager = manager_with_idle_connection(&id).await;
+
+        assert!(!manager.cancel_query(&id).await.unwrap());
+        let reg = query_registration(&id);
+        assert_eq!(
+            reg.cancel_watermark.load(Ordering::SeqCst),
+            0,
+            "空闲取消不推进水位，下一次查询不被误杀"
+        );
+
+        reset_query_registration(&id);
+    }
+
+    /// cancel_query 端到端（误报回归）：取消中断事务连接上的查询 → 第一次取消
+    /// 回报「取消导致事务回滚」；丢弃记录消费清零后，第二次取消不得再误报。
+    #[tokio::test]
+    async fn cancel_query_reports_transaction_drop_once_only() {
+        let id = format!("r12-cancel-once-{}", std::process::id());
+        reset_query_registration(&id);
+        let manager = Arc::new(manager_with_idle_connection(&id).await);
+        let reg = query_registration(&id);
+        // 模拟执行方持事务锁：真实路径中登记丢弃代次发生在持锁期间
+        let txn_lock = manager
+            .connections
+            .read()
+            .await
+            .get(&id)
+            .unwrap()
+            .transaction
+            .clone();
+
+        let inflight = QueryTicket::register(&reg);
+
+        // 持锁期间发起取消：cancel_query 先推进水位、再阻塞在事务锁上，
+        // 本测试在等锁窗口内模拟执行方处理中断并登记丢弃代次（真实时序）
+        let guard = txn_lock.lock().await;
+        let cancel_handle = {
+            let manager = manager.clone();
+            let id = id.clone();
+            tokio::spawn(async move { manager.cancel_query(&id).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while reg.cancel_watermark.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("cancel_query 应在等锁前推进取消水位");
+        assert!(inflight.is_cancelled(), "在途查询应被水位判定取消");
+        inflight.mark_transaction_dropped();
+        drop(guard);
+
+        assert!(
+            cancel_handle.await.unwrap().unwrap(),
+            "取消导致会话事务丢弃应回报 true"
+        );
+        // 第二次取消：丢弃记录已消费，不得重复误报
+        assert!(
+            !manager.cancel_query(&id).await.unwrap(),
+            "丢弃记录已消费，第二次取消不得重复误报"
+        );
+
+        drop(inflight);
+        reset_query_registration(&id);
+    }
+
+    /// cancel_query 端到端（超时误报回归）：超时等非取消中断不登记丢弃代次
+    /// （登记侧按取消水位过滤），下一次无关取消不得误报「取消导致事务回滚」。
+    #[tokio::test]
+    async fn cancel_query_does_not_report_drop_from_non_cancel_abort() {
+        let id = format!("r12-cancel-timeout-{}", std::process::id());
+        reset_query_registration(&id);
+        let manager = manager_with_idle_connection(&id).await;
+        let reg = query_registration(&id);
+
+        // 模拟超时中断：票据未被取消水位终止，mark_transaction_dropped 不登记
+        let ticket = QueryTicket::register(&reg);
+        ticket.mark_transaction_dropped();
+        assert_eq!(
+            reg.transaction_dropped_generation.load(Ordering::SeqCst),
+            0,
+            "非取消中断不得登记丢弃代次"
+        );
+
+        // 有在途票据的取消：推进水位，但无丢弃记录 → 不回报
+        assert!(!manager.cancel_query(&id).await.unwrap());
+
+        drop(ticket);
+        reset_query_registration(&id);
+    }
+
+    /// run_query：发起前已被取消（取消请求先于执行到达）的查询立即拒绝，
+    /// 此时查询 future 尚未轮询，连接完好（connection_broken = false），事务可复用。
+    #[tokio::test]
+    async fn run_query_rejects_cancelled_query_before_start() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let ticket = QueryTicket::register(&reg);
+        reg.cancel_all_in_flight();
+
+        let err = run_query(std::future::pending::<Result<i32, anyhow::Error>>(), &ticket)
+            .await
+            .unwrap_err();
+        let aborted = err
+            .downcast_ref::<QueryAborted>()
+            .expect("取消错误应为 QueryAborted 标记");
+        assert!(!aborted.connection_broken, "发起前取消不应破坏连接");
+        assert_eq!(err.to_string(), "查询已被用户取消");
+    }
+
+    /// run_query：执行中途收到取消请求（水位推进 + notify 唤醒）应终止查询 future，
+    /// 协议流被破坏（connection_broken = true），事务只能随之丢弃。
+    #[tokio::test]
+    async fn run_query_interrupts_in_flight_query_on_cancel() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let ticket = QueryTicket::register(&reg);
+
+        let waker = reg.clone();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waker.cancel_all_in_flight();
+        });
+        let err = run_query(std::future::pending::<Result<i32, anyhow::Error>>(), &ticket)
+            .await
+            .unwrap_err();
+        wake.await.unwrap();
+
+        let aborted = err
+            .downcast_ref::<QueryAborted>()
+            .expect("取消错误应为 QueryAborted 标记");
+        assert!(aborted.connection_broken, "执行中途取消会破坏连接协议流");
+        assert_eq!(err.to_string(), "查询已被用户取消");
+    }
+
+    /// run_query 端到端水位判定：旧代次被拒绝（连接完好），取消之后登记的新代次正常完成、
+    /// 不被上一次取消误杀——并发下「取消请求被新查询吞掉」的旧缺陷不再存在。
+    #[tokio::test]
+    async fn run_query_serves_new_generation_registered_after_cancel() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let old = QueryTicket::register(&reg);
+        reg.cancel_all_in_flight();
+
+        // 旧代次：发起前即拒绝，不消耗查询 future
+        let err = run_query(std::future::pending::<Result<i32, anyhow::Error>>(), &old)
+            .await
+            .unwrap_err();
+        let aborted = err
+            .downcast_ref::<QueryAborted>()
+            .expect("取消错误应为 QueryAborted 标记");
+        assert!(!aborted.connection_broken, "发起前取消连接完好");
+
+        // 新代次：正常完成
+        let fresh = QueryTicket::register(&reg);
+        let value = run_query(async { Ok::<_, anyhow::Error>(41) }, &fresh)
+            .await
+            .unwrap();
+        assert_eq!(value, 41, "取消后登记的新查询不应被误判取消");
+    }
+
+    /// run_query_within：超过指定时长即丢弃查询 future，连接不可复用（connection_broken = true）。
+    #[tokio::test]
+    async fn run_query_times_out_and_marks_connection_broken() {
+        let reg = Arc::new(QueryRegistration::new(None));
+        let ticket = QueryTicket::register(&reg);
+        let err = run_query_within(
+            std::future::pending::<Result<i32, anyhow::Error>>(),
+            &ticket,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        let aborted = err
+            .downcast_ref::<QueryAborted>()
+            .expect("超时错误应为 QueryAborted 标记");
+        assert!(aborted.connection_broken, "超时会丢弃 future，连接不可复用");
+        assert!(aborted.message.contains("超过"), "超时文案应说明已超时: {aborted}");
+    }
+
+    // -------------------------------------------------------------------------
+    // 审查遗留 R1-3：手动事务语句的取消/超时保护（run_transaction_step）。
+    // -------------------------------------------------------------------------
+
+    /// run_transaction_step：超过指定时长即丢弃语句 future（复用查询超时语义），
+    /// 票据随语句结束递减在途计数。
+    #[tokio::test]
+    async fn run_transaction_step_times_out() {
+        let id = format!("r13-step-timeout-{}", std::process::id());
+        reset_query_registration(&id);
+        let reg = query_registration(&id);
+
+        let err = run_transaction_step_within(
+            &id,
+            std::future::pending::<std::result::Result<(), anyhow::Error>>(),
+            Duration::from_millis(20),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("超过"), "应复用查询超时文案: {err}");
+        assert_eq!(
+            reg.running.load(Ordering::SeqCst),
+            0,
+            "票据应随语句结束递减在途计数"
+        );
+
+        reset_query_registration(&id);
+    }
+
+    /// run_transaction_step：COMMIT/ROLLBACK（register_drop = true）被取消中断时
+    /// 登记丢弃代次，cancel_query 据此回报一次。
+    #[tokio::test]
+    async fn run_transaction_step_cancel_registers_drop_for_commit() {
+        let id = format!("r13-step-cancel-commit-{}", std::process::id());
+        reset_query_registration(&id);
+        let reg = query_registration(&id);
+
+        let waker = reg.clone();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waker.cancel_all_in_flight();
+        });
+        let err = run_transaction_step_within(
+            &id,
+            std::future::pending::<std::result::Result<(), anyhow::Error>>(),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap_err();
+        wake.await.unwrap();
+        assert!(err.to_string().contains("取消"), "{err}");
+
+        assert!(
+            reg.take_transaction_dropped(0),
+            "取消导致的会话事务丢弃应登记并回报一次"
+        );
+        assert!(!reg.take_transaction_dropped(0), "消费后不再重复回报");
+
+        reset_query_registration(&id);
+    }
+
+    /// run_transaction_step：BEGIN（register_drop = false）被取消中断时不登记丢弃
+    /// 代次——中断时尚未登记会话事务、无可回滚，回报「取消导致事务回滚」反而是误报。
+    #[tokio::test]
+    async fn run_transaction_step_cancel_does_not_register_drop_for_begin() {
+        let id = format!("r13-step-cancel-begin-{}", std::process::id());
+        reset_query_registration(&id);
+        let reg = query_registration(&id);
+
+        let waker = reg.clone();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            waker.cancel_all_in_flight();
+        });
+        let err = run_transaction_step_within(
+            &id,
+            std::future::pending::<std::result::Result<(), anyhow::Error>>(),
+            Duration::from_secs(5),
+            false,
+        )
+        .await
+        .unwrap_err();
+        wake.await.unwrap();
+        assert!(err.to_string().contains("取消"), "{err}");
+
+        assert_eq!(
+            reg.transaction_dropped_generation.load(Ordering::SeqCst),
+            0,
+            "BEGIN 中断不得登记丢弃代次"
+        );
+        assert!(!reg.take_transaction_dropped(0));
+
+        reset_query_registration(&id);
+    }
+
+    /// run_transaction_step：正常完成透传结果并递减在途计数（与交互式查询共用
+    /// 代次登记，取消语义一致）。
+    #[tokio::test]
+    async fn run_transaction_step_passes_result_through() {
+        let id = format!("r13-step-ok-{}", std::process::id());
+        reset_query_registration(&id);
+        let reg = query_registration(&id);
+
+        let value = run_transaction_step(&id, async { Ok::<_, anyhow::Error>(7u32) }, false)
+            .await
+            .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(reg.running.load(Ordering::SeqCst), 0);
+
+        reset_query_registration(&id);
+    }
+
+    // -------------------------------------------------------------------------
+    // H-03 裸事务控制语句识别：detect_transaction_control 纯函数单测。
+    // -------------------------------------------------------------------------
+
+    /// 单条 BEGIN / BEGIN WORK / START TRANSACTION / COMMIT / ROLLBACK 的识别，覆盖三种驱动。
+    #[test]
+    fn detect_transaction_control_recognizes_single_statements() {
+        use TransactionControlKind::*;
+        // MySQL：BEGIN / BEGIN WORK / START TRANSACTION 都是「开启会话事务」
+        assert_eq!(detect_transaction_control("BEGIN", DriverKind::MySql), Some(Begin));
+        assert_eq!(detect_transaction_control("BEGIN WORK", DriverKind::MySql), Some(Begin));
+        assert_eq!(
+            detect_transaction_control("START TRANSACTION", DriverKind::MySql),
+            Some(Begin)
+        );
+        assert_eq!(detect_transaction_control("COMMIT", DriverKind::MySql), Some(Commit));
+        assert_eq!(detect_transaction_control("ROLLBACK", DriverKind::MySql), Some(Rollback));
+        // PostgreSQL / SQLite 的裸事务控制语句同样识别
+        assert_eq!(detect_transaction_control("BEGIN", DriverKind::Postgres), Some(Begin));
+        assert_eq!(detect_transaction_control("COMMIT", DriverKind::Postgres), Some(Commit));
+        assert_eq!(detect_transaction_control("ROLLBACK", DriverKind::Postgres), Some(Rollback));
+        assert_eq!(detect_transaction_control("BEGIN", DriverKind::Sqlite), Some(Begin));
+        assert_eq!(detect_transaction_control("COMMIT", DriverKind::Sqlite), Some(Commit));
+        assert_eq!(detect_transaction_control("ROLLBACK", DriverKind::Sqlite), Some(Rollback));
+        // 已知取舍（见 detect_transaction_control 文档）：START TRANSACTION 的模式修饰
+        // 不会透传给服务端，仍按普通 BEGIN 登记处理
+        assert_eq!(
+            detect_transaction_control("START TRANSACTION READ ONLY", DriverKind::MySql),
+            Some(Begin)
+        );
+    }
+
+    /// SAVEPOINT 族映射为不改变「事务进行中」状态的 Savepoint；不带 TO SAVEPOINT
+    /// 的 ROLLBACK 才是结束事务。
+    #[test]
+    fn detect_transaction_control_maps_savepoint_statements() {
+        use TransactionControlKind::*;
+        assert_eq!(detect_transaction_control("SAVEPOINT sp", DriverKind::MySql), Some(Savepoint));
+        assert_eq!(
+            detect_transaction_control("ROLLBACK TO SAVEPOINT sp", DriverKind::MySql),
+            Some(Savepoint)
+        );
+        assert_eq!(
+            detect_transaction_control("RELEASE SAVEPOINT sp", DriverKind::MySql),
+            Some(Savepoint)
+        );
+        assert_eq!(
+            detect_transaction_control("ROLLBACK TO SAVEPOINT sp", DriverKind::Postgres),
+            Some(Savepoint)
+        );
+        assert_eq!(detect_transaction_control("ROLLBACK", DriverKind::MySql), Some(Rollback));
+    }
+
+    /// 多语句脚本整体交回原路径处理，绝不把 `BEGIN; INSERT …; COMMIT;` 截断成单条事务控制。
+    #[test]
+    fn detect_transaction_control_ignores_multi_statement_scripts() {
+        assert_eq!(
+            detect_transaction_control("BEGIN; INSERT INTO t VALUES (1); COMMIT;", DriverKind::MySql),
+            None
+        );
+        assert_eq!(detect_transaction_control("COMMIT; COMMIT;", DriverKind::Postgres), None);
+        assert_eq!(detect_transaction_control("BEGIN; SELECT 1; COMMIT;", DriverKind::Sqlite), None);
+    }
+
+    /// MySQL 的 BEGIN…END 复合语句（程序体）不是事务开头，必须交回原路径。
+    #[test]
+    fn detect_transaction_control_ignores_begin_end_program_body() {
+        // 程序体里还有其他语句：解析结果不止一条「纯事务控制」，整体不识别
+        assert_eq!(detect_transaction_control("BEGIN SELECT 1; END", DriverKind::MySql), None);
+        assert_eq!(
+            detect_transaction_control("BEGIN UPDATE t SET x = 1; SELECT 2; END", DriverKind::MySql),
+            None
+        );
+    }
+
+    /// 注释 / 空白包裹、小写与结尾分号不影响单条语句识别。
+    #[test]
+    fn detect_transaction_control_allows_comments_whitespace_and_lowercase() {
+        use TransactionControlKind::*;
+        assert_eq!(
+            detect_transaction_control("/* 头部注释 */\n  BEGIN  ", DriverKind::MySql),
+            Some(Begin)
+        );
+        assert_eq!(detect_transaction_control("begin", DriverKind::MySql), Some(Begin));
+        assert_eq!(detect_transaction_control("Commit", DriverKind::MySql), Some(Commit));
+        assert_eq!(detect_transaction_control("\n\trollback\n", DriverKind::MySql), Some(Rollback));
+        // 结尾分号后没有其他语句，仍算单条
+        assert_eq!(detect_transaction_control("COMMIT;", DriverKind::MySql), Some(Commit));
+    }
+
+    /// 普通 DML/查询不误判；解析失败（如残缺语句、空文本）返回 None，行为与旧版一致。
+    #[test]
+    fn detect_transaction_control_rejects_dml_and_parse_failures() {
+        assert_eq!(detect_transaction_control("SELECT 1", DriverKind::MySql), None);
+        assert_eq!(detect_transaction_control("UPDATE t SET x = 1", DriverKind::MySql), None);
+        assert_eq!(detect_transaction_control("INSERT INTO t VALUES (1)", DriverKind::Postgres), None);
+        assert_eq!(detect_transaction_control("SELECT 1", DriverKind::Sqlite), None);
+        assert_eq!(detect_transaction_control("SELECT FROM", DriverKind::MySql), None);
+        assert_eq!(detect_transaction_control("", DriverKind::MySql), None);
+    }
+
     fn like_filter(column: &str, value: serde_json::Value) -> FilterCondition {
         FilterCondition {
             column: column.to_string(),
@@ -4561,7 +5701,7 @@ mod tests {
             serde_json::Value::String("O'Brien".into()),
         ))
         .expect("build mysql like with quote");
-        assert_eq!(cond, "`name` LIKE '%O\\'Brien%'");
+        assert_eq!(cond, "`name` LIKE '%O''Brien%'");
 
         let cond = build_pg_filter_condition(&like_filter(
             "name",
@@ -5026,6 +6166,103 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&selected.rows[0][0]).unwrap(),
             serde_json::json!("ok")
+        );
+
+        let _ = manager
+            .execute(&id, &db, &format!("DROP TABLE IF EXISTS `{table}`"))
+            .await;
+    }
+
+    /// TC-01/TC-02（H-01/H-02）真实读链路回归：含 TINYTEXT/MEDIUMTEXT/TINYBLOB/
+    /// MEDIUMBLOB/DECIMAL(65,30) 的表必须能整表读取，且各列按正确类型解码。
+    #[tokio::test]
+    #[ignore = "需要真实 MySQL 测试库：设置 AURORADB_TEST_MYSQL_* 后执行 cargo test -- --ignored"]
+    async fn mysql_text_blob_decimal_read_roundtrip() {
+        let Some((manager, id, db)) = mysql_test_connection().await else {
+            return;
+        };
+        let table = format!("qa_types_{}", std::process::id());
+        manager
+            .execute(
+                &id,
+                &db,
+                &format!(
+                    "CREATE TABLE `{table}` (
+                        id INT PRIMARY KEY,
+                        intro TINYTEXT,
+                        bio MEDIUMTEXT,
+                        avatar TINYBLOB,
+                        log MEDIUMBLOB,
+                        score DECIMAL(65,30)
+                    )"
+                ),
+            )
+            .await
+            .unwrap();
+        manager
+            .execute(
+                &id,
+                &db,
+                &format!(
+                    "INSERT INTO `{table}` VALUES (
+                        1, '短简介', '中等长度简介', _binary 0x01, _binary 0x0102,
+                        12345678901234567890123456789012.123456789012345678901234567890
+                    )"
+                ),
+            )
+            .await
+            .unwrap();
+
+        let req = DataQueryRequest {
+            connection_id: id.clone(),
+            database: db.clone(),
+            table: table.clone(),
+            columns: None,
+            filter: None,
+            filters: None,
+            filter_logic: None,
+            search: None,
+            sort_column: None,
+            sort_direction: None,
+            page: 1,
+            page_size: 10,
+            after: None,
+        };
+        let resp = manager
+            .query_table(&id, &db, &table, req)
+            .await
+            .expect("H-01：含 TINYTEXT/MEDIUMTEXT/TINYBLOB/MEDIUMBLOB 列的表必须可整表读取");
+        assert_eq!(resp.rows.len(), 1);
+        let row = &resp.rows[0];
+
+        // 列序：id, intro, bio, avatar, log, score
+        assert!(matches!(&row[0], CellValue::Integer(1)), "id 应为整数：{:?}", row[0]);
+        assert!(
+            matches!(&row[1], CellValue::String(s) if s == "短简介"),
+            "TINYTEXT 应按文本解码：{:?}",
+            row[1]
+        );
+        assert!(
+            matches!(&row[2], CellValue::String(s) if s == "中等长度简介"),
+            "MEDIUMTEXT 应按文本解码：{:?}",
+            row[2]
+        );
+        // H-01：BLOB 族按 Base64 Binary 解码，不再误判为整数
+        assert!(
+            matches!(&row[3], CellValue::Binary(s) if s == "AQ=="),
+            "TINYBLOB 应按 Binary 解码：{:?}",
+            row[3]
+        );
+        assert!(
+            matches!(&row[4], CellValue::Binary(s) if s == "AQI="),
+            "MEDIUMBLOB 应按 Binary 解码：{:?}",
+            row[4]
+        );
+        // H-02：62 位有效数字超出 rust_decimal 表示范围，按原文返回完整精度
+        assert!(
+            matches!(&row[5], CellValue::String(s) if s == "12345678901234567890123456789012.123456789012345678901234567890"),
+            "DECIMAL(65,30) 应按原文保留完整精度：{:?}",
+            row[5]
         );
 
         let _ = manager

@@ -41,9 +41,11 @@ export function useVirtualRows(
     return Math.min(Math.max(last, start.value + 1), total)
   })
 
-  const paddingTop = computed(() => (enabled.value ? start.value * rowHeight.value : 0))
+  const paddingTop = computed(() =>
+    enabled.value ? Math.round(start.value * rowHeight.value) : 0
+  )
   const paddingBottom = computed(() =>
-    enabled.value ? Math.max(0, (count() - end.value) * rowHeight.value) : 0
+    enabled.value ? Math.max(0, Math.round((count() - end.value) * rowHeight.value)) : 0
   )
 
   let frame = 0

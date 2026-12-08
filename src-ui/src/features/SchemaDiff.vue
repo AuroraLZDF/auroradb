@@ -62,7 +62,7 @@
         variant="primary"
         :loading="comparing"
         :disabled="!canCompare"
-        @click="runCompare"
+        @click="runCompare()"
       >
         <Play :size="14" /> {{ t('schemaDiff.compare') }}
       </Button>
@@ -189,6 +189,11 @@
           </div>
 
           <div class="detail-body">
+            <!-- 只读风险提示：不改写数据，仅提醒先清理目标库存量数据 -->
+            <div v-if="hasDataConversionRisk" class="data-risk-banner">
+              <AlertTriangle :size="14" />
+              <span>{{ t('schemaDiff.dataRiskBanner') }}</span>
+            </div>
             <section v-if="activeTable.columns.length > 0" class="diff-section">
               <h4>{{ t('schemaDiff.columnsDiff', { count: activeTable.columns.length }) }}</h4>
               <div
@@ -199,6 +204,11 @@
                 <span class="row-name">{{ column.name }}</span>
                 <span class="badge small" :class="column.change">{{ changeLabel(column.change) }}</span>
                 <span class="row-detail">{{ columnDetail(column) }}</span>
+                <span
+                  v-if="column.data_conversion_risk"
+                  class="risk-badge"
+                  :title="t('schemaDiff.dataRiskBanner')"
+                >{{ t('schemaDiff.dataRiskColumn') }}</span>
               </div>
             </section>
 
@@ -239,6 +249,7 @@
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeftRight,
   CheckCircle2,
   Copy,
@@ -282,6 +293,22 @@ const { success: showSuccess } = useToast()
 
 const SYSTEM_DATABASES = ['information_schema', 'mysql', 'performance_schema', 'sys']
 
+type ScopeKind = 'database' | 'schema'
+
+interface CompareEndpointSnapshot {
+  sourceConnectionId: string
+  sourceDatabase: string
+  targetConnectionId: string
+  targetDatabase: string
+  sourceUsesScopes: boolean
+  targetUsesScopes: boolean
+  sourceScopeKind: ScopeKind
+  targetScopeKind: ScopeKind
+  targetConnectionDatabase: string
+}
+
+const ENDPOINT_CHANGED_MESSAGE = '源端点或目标端点已变化，请重新比较后再应用。'
+
 const sourceConnectionId = ref(props.initialConnectionId || props.connections[0]?.id || '')
 const targetConnectionId = ref(props.initialConnectionId || props.connections[0]?.id || '')
 const sourceDatabase = ref(props.initialDatabase)
@@ -297,9 +324,11 @@ const applying = ref(false)
 const errorMessage = ref('')
 const successMessage = ref('')
 const diff = ref<SchemaDiff | null>(null)
+const comparedEndpoint = ref<CompareEndpointSnapshot | null>(null)
 const filter = ref<DiffChange | 'all'>('all')
 const selectedTableName = ref('')
 const copiedKey = ref('')
+let compareSequence = 0
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 onUnmounted(() => {
@@ -350,7 +379,7 @@ const targetUsesScopes = computed(() => isSchemaScope(targetConnectionId.value))
 const usesScopes = computed(() => sourceUsesScopes.value || targetUsesScopes.value)
 
 /** 作用域类型：PG 下若所选名称是当前连接库内的 schema 则为 schema，否则按整库处理 */
-function scopeKindOf(connectionId: string, scope: string): 'database' | 'schema' {
+function scopeKindOf(connectionId: string, scope: string): ScopeKind {
   if (!isSchemaScope(connectionId)) return 'database'
   return (schemaCache[connectionId] ?? []).includes(scope) ? 'schema' : 'database'
 }
@@ -378,6 +407,49 @@ const canCompare = computed(() =>
 /** 目标作用域跨库时禁止 apply（后端只把 DDL 落到连接配置库） */
 const canApply = computed(() => !crossDatabaseApplyBlocked.value)
 
+function captureCompareEndpoint(): CompareEndpointSnapshot {
+  return {
+    sourceConnectionId: sourceConnectionId.value,
+    sourceDatabase: sourceDatabase.value,
+    targetConnectionId: targetConnectionId.value,
+    targetDatabase: targetDatabase.value,
+    sourceUsesScopes: sourceUsesScopes.value,
+    targetUsesScopes: targetUsesScopes.value,
+    sourceScopeKind: sourceScopeKind.value,
+    targetScopeKind: targetScopeKind.value,
+    targetConnectionDatabase: targetConnectionDatabase.value
+  }
+}
+
+function isSameCompareEndpoint(
+  left: CompareEndpointSnapshot,
+  right: CompareEndpointSnapshot
+): boolean {
+  return left.sourceConnectionId === right.sourceConnectionId &&
+    left.sourceDatabase === right.sourceDatabase &&
+    left.targetConnectionId === right.targetConnectionId &&
+    left.targetDatabase === right.targetDatabase &&
+    left.sourceUsesScopes === right.sourceUsesScopes &&
+    left.targetUsesScopes === right.targetUsesScopes &&
+    left.sourceScopeKind === right.sourceScopeKind &&
+    left.targetScopeKind === right.targetScopeKind &&
+    left.targetConnectionDatabase === right.targetConnectionDatabase
+}
+
+/** 端点变化后，旧请求和旧差异都不得再参与展示或应用 */
+function invalidateComparison() {
+  compareSequence += 1
+  comparing.value = false
+  diff.value = null
+  comparedEndpoint.value = null
+  selectedTableName.value = ''
+}
+
+function rejectStaleApply() {
+  invalidateComparison()
+  errorMessage.value = ENDPOINT_CHANGED_MESSAGE
+}
+
 const filterTabs = computed(() => {
   if (!diff.value) return []
   return [
@@ -398,6 +470,11 @@ const activeTable = computed(() => {
   const tables = filteredTables.value
   return tables.find((table) => table.name === selectedTableName.value) ?? tables[0] ?? null
 })
+
+// 当前表是否存在字符列改数值列的数据兼容风险（只读检测，用于展示提示）
+const hasDataConversionRisk = computed(() =>
+  activeTable.value?.columns.some((column) => column.data_conversion_risk) ?? false
+)
 
 function changeLabel(change: DiffChange): string {
   if (change === 'added') return t('schemaDiff.added')
@@ -482,61 +559,82 @@ async function syncDatabases(
 }
 
 watch(sourceConnectionId, (id) => {
-  diff.value = null
+  invalidateComparison()
   void syncDatabases(id, sourceDatabase, (value) => {
     dbLoading.source = value
   })
 }, { immediate: true })
 
 watch(targetConnectionId, (id) => {
-  diff.value = null
+  invalidateComparison()
   void syncDatabases(id, targetDatabase, (value) => {
     dbLoading.target = value
   })
 }, { immediate: true })
 
 watch([sourceDatabase, targetDatabase], () => {
-  diff.value = null
+  invalidateComparison()
+})
+
+watch([sourceUsesScopes, targetUsesScopes, sourceScopeKind, targetScopeKind, targetConnectionDatabase], () => {
+  if (comparing.value || comparedEndpoint.value) {
+    invalidateComparison()
+  }
 })
 
 function swapEndpoints() {
+  invalidateComparison()
   const connection = sourceConnectionId.value
   const database = sourceDatabase.value
   sourceConnectionId.value = targetConnectionId.value
   targetConnectionId.value = connection
   sourceDatabase.value = targetDatabase.value
   targetDatabase.value = database
-  diff.value = null
 }
 
-async function runCompare() {
-  if (!canCompare.value) return
-  if (sourceConnectionId.value === targetConnectionId.value &&
-      sourceDatabase.value === targetDatabase.value) {
+async function runCompare(endpoint?: CompareEndpointSnapshot) {
+  const snapshot = endpoint ?? captureCompareEndpoint()
+  if (!snapshot.sourceConnectionId || !snapshot.sourceDatabase ||
+      !snapshot.targetConnectionId || !snapshot.targetDatabase) return
+  if (snapshot.sourceConnectionId === snapshot.targetConnectionId &&
+      snapshot.sourceDatabase === snapshot.targetDatabase) {
     errorMessage.value = t('schemaDiff.sameDatabase')
     return
   }
   // PG 两侧作用域类型必须一致：整库 vs schema 无法对比（后端也会校验，这里提前给出可读提示）
-  if (usesScopes.value && sourceScopeKind.value !== targetScopeKind.value) {
+  if ((snapshot.sourceUsesScopes || snapshot.targetUsesScopes) &&
+      snapshot.sourceScopeKind !== snapshot.targetScopeKind) {
     errorMessage.value = t('schemaDiff.scopeMismatch')
     return
   }
+
+  const requestSequence = ++compareSequence
   comparing.value = true
   errorMessage.value = ''
   try {
-    diff.value = await dataBrowser.compareSchemas(
-      sourceConnectionId.value,
-      sourceDatabase.value,
-      targetConnectionId.value,
-      targetDatabase.value
+    const result = await dataBrowser.compareSchemas(
+      snapshot.sourceConnectionId,
+      snapshot.sourceDatabase,
+      snapshot.targetConnectionId,
+      snapshot.targetDatabase
     )
+    if (requestSequence !== compareSequence ||
+        !isSameCompareEndpoint(snapshot, captureCompareEndpoint())) return
+    diff.value = result
+    comparedEndpoint.value = snapshot
     filter.value = 'all'
-    selectedTableName.value = diff.value.tables[0]?.name ?? ''
+    selectedTableName.value = result.tables[0]?.name ?? ''
   } catch (err) {
+    if (requestSequence !== compareSequence ||
+        !isSameCompareEndpoint(snapshot, captureCompareEndpoint())) return
     diff.value = null
+    comparedEndpoint.value = null
+    selectedTableName.value = ''
     errorMessage.value = t('schemaDiff.compareFailed', { message: String(err) })
   } finally {
-    comparing.value = false
+    if (requestSequence === compareSequence) {
+      comparing.value = false
+    }
   }
 }
 
@@ -596,6 +694,13 @@ function highlightStatements(statements: string[]): string {
 async function applyTableDiff() {
   const table = activeTable.value
   if (!table || table.statements.length === 0 || applying.value) return
+
+  const endpoint = comparedEndpoint.value
+  if (!endpoint || !isSameCompareEndpoint(endpoint, captureCompareEndpoint())) {
+    rejectStaleApply()
+    return
+  }
+  const appliedCompareSequence = compareSequence
   if (crossDatabaseApplyBlocked.value) {
     errorMessage.value = t('schemaDiff.crossDatabaseApplyUnsupported')
     return
@@ -608,7 +713,7 @@ async function applyTableDiff() {
       message: t('schemaDiff.applyConfirm', {
         table: table.name,
         count: table.statements.length,
-        database: targetDatabase.value
+        database: endpoint.targetDatabase
       }),
       confirmText: t('schemaDiff.apply'),
       requireAcknowledge: true
@@ -616,13 +721,20 @@ async function applyTableDiff() {
     if (!confirmed) return
   }
 
+  // 确认框打开期间端点可能已变化；即使切回原值，也必须重新比较后才能应用
+  if (comparedEndpoint.value !== endpoint ||
+      !isSameCompareEndpoint(endpoint, captureCompareEndpoint())) {
+    rejectStaleApply()
+    return
+  }
+
   applying.value = true
   errorMessage.value = ''
   successMessage.value = ''
   try {
     const result = await dataBrowser.applySchemaDiff(
-      targetConnectionId.value,
-      targetDatabase.value,
+      endpoint.targetConnectionId,
+      endpoint.targetDatabase,
       table.statements
     )
     if (result.failed_at != null) {
@@ -634,8 +746,12 @@ async function applyTableDiff() {
     } else {
       successMessage.value = t('schemaDiff.applySuccess', { count: result.applied })
       showSuccess(t('schemaDiff.applySuccess', { count: result.applied }))
-      // 同步成功后重新对比，刷新差异视图
-      await runCompare()
+      // 同步成功后仍按本次比较的端点刷新；若期间已有新比较，则不得覆盖新视图
+      if (comparedEndpoint.value === endpoint &&
+          compareSequence === appliedCompareSequence &&
+          isSameCompareEndpoint(endpoint, captureCompareEndpoint())) {
+        await runCompare(endpoint)
+      }
     }
   } catch (err) {
     errorMessage.value = t('schemaDiff.applyFailed', { message: String(err) })
@@ -1104,6 +1220,38 @@ async function applyTableDiff() {
   font-size: var(--text-xs);
   line-height: 1.6;
   word-break: break-word;
+}
+
+/* 数据转换风险提示：只读检测，提醒先清理目标库存量数据 */
+.data-risk-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--warning-500);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--warning-500) 10%, transparent);
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.data-risk-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--warning-500);
+}
+
+.risk-badge {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--warning-500);
+  background: color-mix(in srgb, var(--warning-500) 14%, transparent);
+  white-space: nowrap;
+  cursor: help;
 }
 
 .statement-block {

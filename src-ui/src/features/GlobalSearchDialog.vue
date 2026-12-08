@@ -198,7 +198,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { t } from '@/i18n'
 import { useConnectionStore } from '@/stores/connection'
@@ -261,6 +261,13 @@ const searchData = ref(false)
 const searching = ref(false)
 const error = ref('')
 const result = ref<SearchResult | null>(null)
+// 搜索请求代次（H-12）：每次搜索递增；慢的旧响应返回后凭代次丢弃，
+// 避免覆盖新一轮搜索的结果。切换连接或关闭对话框时也会使其过期
+let searchGeneration = 0
+// 结果快照对应的连接 id：搜索 IPC 的结果条目只带 database/table，不携带连接字段，
+// openTable 必须回放搜索时使用的连接，而不是当前下拉框选中的连接，
+// 否则可能打开另一连接下的同名表
+const resultConnectionId = ref('')
 
 const connectionOptions = computed(() =>
   connStore.activeConnections.map(c => ({
@@ -338,11 +345,15 @@ async function runSearch() {
     return
   }
 
+  // 快照本次搜索使用的连接：请求与结果打开都基于该快照（H-12）
+  const searchConnectionId = connectionId.value
+  // 本次请求的代次：新搜索、切换连接或关闭对话框都会使其过期
+  const generation = ++searchGeneration
   searching.value = true
   try {
-    result.value = await invoke<SearchResult>('global_search', {
+    const response = await invoke<SearchResult>('global_search', {
       request: {
-        connection_id: connectionId.value,
+        connection_id: searchConnectionId,
         // PG 只允许当前数据库：搜索范围固定为连接库
         database: supportsAllDatabaseSearch.value ? database.value || null : null,
         keyword: keyword.value.trim(),
@@ -352,23 +363,40 @@ async function runSearch() {
         search_data: searchData.value,
       },
     })
+    // 响应返回时校验代次：过期丢弃，不写结果状态
+    if (generation !== searchGeneration) return
+    result.value = response
+    resultConnectionId.value = searchConnectionId
   } catch (e) {
+    // 过期请求的错误同样丢弃，避免覆盖新一轮搜索的状态
+    if (generation !== searchGeneration) return
     error.value = t('search.failed', { error: String(e) })
     result.value = null
   } finally {
-    searching.value = false
+    // 过期请求不重置 searching：新一轮搜索可能仍在进行中
+    if (generation === searchGeneration) searching.value = false
   }
 }
 
 function openTable(db: string, table: string) {
-  emit('open-table', connectionId.value, db, table)
+  // 用搜索结果快照的连接打开（H-12）：结果条目不携带 connectionId，
+  // 不能用当前选中的连接，否则可能打开另一连接下的同名表
+  emit('open-table', resultConnectionId.value, db, table)
 }
 
 watch(connectionId, async (id, old) => {
   if (id === old) return
+  // 切换连接：清空结果的同时使进行中的搜索请求过期（H-12），
+  // 旧连接的慢响应返回后不再写入
+  searchGeneration++
   database.value = ''
   result.value = null
   await loadDatabases(id)
+})
+
+// 关闭对话框（父组件 v-if 卸载）时使进行中的搜索请求过期（H-12）
+onUnmounted(() => {
+  searchGeneration++
 })
 
 onMounted(async () => {

@@ -101,6 +101,9 @@ pub struct SchemaColumnDiff {
     pub source: Option<String>,
     pub target: Option<String>,
     pub details: Vec<String>,
+    /// 只读风险标记：字符列改为数值列时，目标库已有数据若含空串/非数字文本，
+    /// 严格模式下的 MODIFY COLUMN 将失败。仅用于 UI 提示，不影响生成的 DDL。
+    pub data_conversion_risk: bool,
 }
 
 /// 索引级差异
@@ -477,6 +480,7 @@ pub fn diff_schemas(
                             source: Some(column_definition(c)),
                             target: None,
                             details: vec!["仅源库存在".to_string()],
+                            data_conversion_risk: false,
                         })
                         .collect(),
                     indexes: table
@@ -533,6 +537,7 @@ pub fn diff_schemas(
                     source: None,
                     target: Some(column_definition(c)),
                     details: vec!["仅目标库存在".to_string()],
+                    data_conversion_risk: false,
                 })
                 .collect(),
             indexes: table
@@ -591,6 +596,7 @@ fn compare_table(
                     source: Some(column_definition(column)),
                     target: None,
                     details: vec!["仅源库存在".to_string()],
+                    data_conversion_risk: false,
                 });
             }
             Some(target_column) => {
@@ -605,6 +611,7 @@ fn compare_table(
                     source: Some(column_definition(column)),
                     target: Some(column_definition(target_column)),
                     details: column_details(column, target_column),
+                    data_conversion_risk: has_string_to_numeric_risk(target_column, column),
                 });
             }
         }
@@ -627,6 +634,7 @@ fn compare_table(
             source: None,
             target: Some(column_definition(column)),
             details: vec!["仅目标库存在".to_string()],
+            data_conversion_risk: false,
         });
     }
 
@@ -851,6 +859,54 @@ fn normalize_extra(extra: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+/// MySQL 基类型：取列类型中 `(`/空白前的部分并小写，如 "varchar(100)" -> "varchar"
+fn mysql_base_type(column_type: &str) -> String {
+    let trimmed = column_type.trim();
+    let end = trimmed
+        .find(|c: char| c == '(' || c.is_whitespace())
+        .unwrap_or(trimmed.len());
+    trimmed[..end].to_ascii_lowercase()
+}
+
+fn is_string_base_type(base: &str) -> bool {
+    matches!(
+        base,
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
+    )
+}
+
+fn is_numeric_base_type(base: &str) -> bool {
+    matches!(
+        base,
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "decimal"
+            | "numeric"
+            | "float"
+            | "double"
+            | "real"
+    )
+}
+
+/// 只读风险检测：旧列为字符类型、新列为数值类型时，目标库已有数据若含
+/// 空串/非数字文本，严格模式下的 MODIFY COLUMN 将失败（如 Incorrect integer value）。
+/// 仅用于 UI 提示，不改变生成的 DDL，也不做任何数据改写。
+fn has_string_to_numeric_risk(
+    old_column: &SchemaCompareColumn,
+    new_column: &SchemaCompareColumn,
+) -> bool {
+    // 生成列不落盘，无存量数据可冲突
+    if is_generated(&old_column.extra.to_ascii_lowercase()) {
+        return false;
+    }
+    is_string_base_type(&mysql_base_type(&old_column.column_type))
+        && is_numeric_base_type(&mysql_base_type(&new_column.column_type))
 }
 
 fn column_details(source: &SchemaCompareColumn, target: &SchemaCompareColumn) -> Vec<String> {
@@ -1777,6 +1833,7 @@ fn pg_compare_table(
                     source: Some(pg_column_definition(column)),
                     target: None,
                     details: vec!["仅源库存在".to_string()],
+                    data_conversion_risk: false,
                 });
             }
             Some(target_column) => {
@@ -1799,6 +1856,7 @@ fn pg_compare_table(
                     source: Some(pg_column_definition(column)),
                     target: Some(pg_column_definition(target_column)),
                     details: column_details(column, target_column),
+                    data_conversion_risk: false,
                 });
             }
         }
@@ -1819,6 +1877,7 @@ fn pg_compare_table(
             source: None,
             target: Some(pg_column_definition(column)),
             details: vec!["仅目标库存在".to_string()],
+            data_conversion_risk: false,
         });
     }
 
@@ -1986,6 +2045,7 @@ fn pg_object_detail_diffs(
             source: Some(pg_column_definition(column)),
             target: None,
             details: vec!["仅源库存在".to_string()],
+            data_conversion_risk: false,
         })
         .collect();
     let indexes = table
@@ -2133,6 +2193,7 @@ fn diff_schemas_postgres(
                 source: None,
                 target: Some(pg_column_definition(column)),
                 details: vec!["仅目标库存在".to_string()],
+                data_conversion_risk: false,
             })
             .collect();
         let indexes = table
@@ -2573,6 +2634,7 @@ fn diff_schemas_sqlite(
                 source: None,
                 target: Some(sqlite_column_definition(column)),
                 details: vec!["仅目标库存在".to_string()],
+                data_conversion_risk: false,
             })
             .collect();
         let indexes = table
@@ -2672,6 +2734,7 @@ fn sqlite_compare_table(
                     source: Some(sqlite_column_definition(column)),
                     target: None,
                     details: vec!["仅源库存在".to_string()],
+                    data_conversion_risk: false,
                 });
             }
             Some(target_column) => {
@@ -2686,6 +2749,7 @@ fn sqlite_compare_table(
                     source: Some(sqlite_column_definition(column)),
                     target: Some(sqlite_column_definition(target_column)),
                     details: column_details(column, target_column),
+                    data_conversion_risk: false,
                 });
             }
         }
@@ -2705,6 +2769,7 @@ fn sqlite_compare_table(
             source: None,
             target: Some(sqlite_column_definition(column)),
             details: vec!["仅目标库存在".to_string()],
+            data_conversion_risk: false,
         });
     }
 
@@ -3078,6 +3143,7 @@ fn sqlite_object_detail_diffs(
             source: Some(sqlite_column_definition(column)),
             target: None,
             details: vec!["仅源库存在".to_string()],
+            data_conversion_risk: false,
         })
         .collect();
     let indexes = table
@@ -3214,6 +3280,59 @@ mod tests {
     }
 
     #[test]
+    fn string_to_numeric_change_flags_data_risk() {
+        let mut new_col = column("sid", "int(10)");
+        new_col.default_value = Some("0".to_string());
+        let source = vec![table(
+            "subscribes",
+            vec![column("id", "int"), new_col],
+            vec![],
+        )];
+        let target = vec![table(
+            "subscribes",
+            vec![column("id", "int"), column("sid", "varchar(100)")],
+            vec![],
+        )];
+
+        let diff = diff_schemas("base", "target", &source, &target);
+
+        assert_eq!(diff.summary.changed_columns, 1);
+        let col_diff = diff.tables[0]
+            .columns
+            .iter()
+            .find(|c| c.name == "sid")
+            .unwrap();
+        assert!(col_diff.data_conversion_risk);
+        // 只读检测不改变 DDL：仍只有一条 ALTER 语句，不做数据改写
+        assert_eq!(diff.tables[0].statements.len(), 1);
+        assert!(diff.tables[0].statements[0].contains("MODIFY COLUMN"));
+    }
+
+    #[test]
+    fn numeric_widening_has_no_data_risk() {
+        let source = vec![table(
+            "users",
+            vec![column("id", "int"), column("uid", "bigint")],
+            vec![],
+        )];
+        let target = vec![table(
+            "users",
+            vec![column("id", "int"), column("uid", "int")],
+            vec![],
+        )];
+
+        let diff = diff_schemas("base", "target", &source, &target);
+
+        assert_eq!(diff.summary.changed_columns, 1);
+        let col_diff = diff.tables[0]
+            .columns
+            .iter()
+            .find(|c| c.name == "uid")
+            .unwrap();
+        assert!(!col_diff.data_conversion_risk);
+    }
+
+    #[test]
     fn detects_index_changes() {
         let source = vec![table(
             "users",
@@ -3267,7 +3386,7 @@ mod tests {
             "CURRENT_TIMESTAMP"
         );
         assert_eq!(render_default("uuid()", "DEFAULT_GENERATED"), "(uuid())");
-        assert_eq!(render_default("it's", ""), "'it\\'s'");
+        assert_eq!(render_default("it's", ""), "'it''s'");
         assert_eq!(render_default("b'1'", ""), "b'1'");
     }
 

@@ -5,6 +5,10 @@ export interface EditorTabState {
   sql: string
   dirty: boolean
   lastExecutedAt?: number
+  /** 该草稿上次使用的数据库/schema；旧草稿可能为空，禁止据此自动执行 */
+  database?: string
+  /** 草稿所属连接的稳定标识（优先连接 ID，旧记录可能只有 saved connection id） */
+  connectionId?: string
 }
 
 const DRAFTS_KEY = 'auroradb.editor.drafts'
@@ -45,6 +49,13 @@ export const useEditorTabsStore = defineStore('editorTabs', () => {
     const state = ensure(tabId)
     state.sql = sql
     state.dirty = true
+  }
+
+  /** 记录 Tab 的执行目标；数据库为空时执行层必须要求用户显式选择 */
+  function setTarget(tabId: string, target: { connectionId?: string; database?: string }) {
+    const state = ensure(tabId)
+    if (target.connectionId !== undefined) state.connectionId = target.connectionId
+    if (target.database !== undefined) state.database = target.database
   }
 
   function getSql(tabId: string): string {
@@ -124,7 +135,13 @@ export const useEditorTabsStore = defineStore('editorTabs', () => {
       for (const [id, state] of Object.entries(payload.tabs)) {
         if (!state || typeof state.sql !== 'string' || !state.sql.trim()) continue
         if (count >= MAX_DRAFTS) break
-        valid[id] = { sql: state.sql, dirty: false, lastExecutedAt: state.lastExecutedAt }
+        valid[id] = {
+          sql: state.sql,
+          dirty: false,
+          lastExecutedAt: state.lastExecutedAt,
+          database: typeof state.database === 'string' ? state.database : '',
+          connectionId: typeof state.connectionId === 'string' ? state.connectionId : '',
+        }
         count++
       }
       tabs.value = valid
@@ -152,6 +169,7 @@ export const useEditorTabsStore = defineStore('editorTabs', () => {
     tabs,
     ensure,
     setSql,
+    setTarget,
     getSql,
     markClean,
     markExecuted,

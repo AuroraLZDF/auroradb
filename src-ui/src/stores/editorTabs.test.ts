@@ -136,6 +136,22 @@ describe('editorTabs 草稿恢复', () => {
     expect(restored.dirtyCount).toBe(0)
   })
 
+  it('saveNow 与 restore 保留连接和数据库目标', () => {
+    const store = useEditorTabsStore()
+    store.setSql('tab-target', 'SELECT * FROM orders')
+    store.setTarget('tab-target', { connectionId: 'conn-a', database: 'sales' })
+    store.markExecuted('tab-target')
+    store.saveNow()
+
+    setActivePinia(createPinia())
+    const restored = useEditorTabsStore()
+    restored.restore()
+    expect(restored.tabs['tab-target']).toMatchObject({
+      connectionId: 'conn-a',
+      database: 'sales',
+    })
+  })
+
   it('版本不符时丢弃整份草稿', () => {
     localStorage.setItem(
       DRAFTS_KEY,

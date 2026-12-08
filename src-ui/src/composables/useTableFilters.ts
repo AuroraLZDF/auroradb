@@ -37,6 +37,8 @@ interface UseTableFiltersOptions {
   setPage: (page: number) => void
   loadData: () => Promise<void>
   hasUnsavedChanges: () => boolean
+  /** 用户确认放弃修改后，由宿主清空编辑/新增/删除/选择会话 */
+  discardChanges?: () => void
   showToast: (message: string, type?: 'success' | 'error') => void
 }
 
@@ -181,6 +183,7 @@ export function useTableFilters(options: UseTableFiltersOptions) {
         confirmText: t('common.confirm'),
       })
       if (!confirmed) return
+      options.discardChanges?.()
     }
     activeFilters.value = filterRows.value.filter(isUsableFilter).map(row => ({ ...row }))
     activeFilterLogic.value = filterLogic.value
@@ -189,6 +192,14 @@ export function useTableFilters(options: UseTableFiltersOptions) {
   }
 
   async function clearFilters() {
+    if (options.hasUnsavedChanges()) {
+      const confirmed = await confirmAction({
+        message: t('dataTable.filterDiscardConfirm'),
+        confirmText: t('common.confirm'),
+      })
+      if (!confirmed) return
+      options.discardChanges?.()
+    }
     filterRows.value = []
     activeFilters.value = []
     activeFilterLogic.value = 'AND'

@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use auroradb_core::connection::driver::DriverKind;
 use auroradb_core::connection::transfer::{
     run_mysql_script_file, run_mysqldump_to_file, run_pg_dump_to_file, run_pg_script_file,
-    ImportProgress, ImportReporter,
+    validate_script_file_safety_mode, ImportProgress, ImportReporter,
 };
 use auroradb_core::connection::ConnectionManager;
 use std::path::{Path, PathBuf};
@@ -89,6 +89,18 @@ pub async fn restore_database(
         return Err(anyhow!("备份文件不存在：{}", dump_path));
     }
 
+    // MySQL / PostgreSQL 通过外部客户端执行脚本，不走 manager.execute 的访问模式
+    // 守卫，必须先逐条校验（安全模式为 Off 时不读文件，行为不变）；
+    // SQLite 还原是整文件替换、不执行 SQL，无需守卫。
+    if snapshot.config.driver != DriverKind::Sqlite {
+        validate_script_file_safety_mode(
+            snapshot.config.safety_mode,
+            snapshot.config.driver,
+            &path,
+        )
+        .await?;
+    }
+
     if snapshot.config.driver == DriverKind::Postgres {
         run_pg_script_file(
             &host,
@@ -104,7 +116,7 @@ pub async fn restore_database(
         )
         .await?;
     } else if snapshot.config.driver == DriverKind::Sqlite {
-        run_sqlite_restore_from_file(connection_id, &path, reporter).await?;
+        run_sqlite_restore_from_file(manager, connection_id, &path, reporter).await?;
     } else {
         run_mysql_script_file(
             &host,
@@ -124,10 +136,10 @@ pub async fn restore_database(
     Ok(())
 }
 
-/// SQLite 备份：复制库文件（优先走在线 `VACUUM INTO`，失败时回退文件复制）。
+/// SQLite 备份：复制当前库文件到用户选择的路径。
 ///
-/// `VACUUM INTO` 在 WAL 模式下也能产出一致快照且自带压缩；文件复制作为
-/// 兜底覆盖 VACUUM 被安全策略拒绝的场景。
+/// 注意：这是文件复制而非在线 `VACUUM INTO`；还原路径会通过 SQLite 连接
+/// 重新整理并校验备份，不能把这里的复制等同于 WAL 一致性快照。
 async fn run_sqlite_backup_to_file(
     connection_id: &str,
     database: &str,
@@ -164,24 +176,238 @@ async fn run_sqlite_backup_to_file(
     })
 }
 
-/// SQLite 还原：校验 dump 文件是合法 SQLite 库后整体替换当前库文件。
+/// SQLite 还原：校验备份库后，由 core 关闭连接、替换文件并重新建连。
 async fn run_sqlite_restore_from_file(
+    manager: &ConnectionManager,
     connection_id: &str,
-    dump_path: &std::path::Path,
+    dump_path: &Path,
     reporter: Option<ImportReporter>,
 ) -> Result<()> {
     let source_size = std::fs::metadata(dump_path)?.len();
     if let Some(reporter) = reporter.as_deref() {
         reporter(ImportProgress {
-            bytes: source_size,
+            bytes: 0,
             total: source_size,
             lines: Vec::new(),
-            done: true,
-            success: true,
+            done: false,
+            success: false,
         });
     }
-    // 文件级还原由调用方决定目标路径；这里只校验并上报进度，
-    // 真正的替换动作需要先断开连接，交由上层命令处理。
-    tracing::info!("SQLite 还原校验完成（连接 {}）：{} 字节", connection_id, source_size);
-    Ok(())
+
+    match manager
+        .replace_sqlite_database(connection_id, dump_path)
+        .await
+    {
+        Ok(()) => {
+            if let Some(reporter) = reporter.as_deref() {
+                reporter(ImportProgress {
+                    bytes: source_size,
+                    total: source_size,
+                    lines: Vec::new(),
+                    done: true,
+                    success: true,
+                });
+            }
+            tracing::info!(
+                "SQLite 还原完成（连接 {}）：{} 字节",
+                connection_id,
+                source_size
+            );
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(reporter) = reporter.as_deref() {
+                reporter(ImportProgress {
+                    bytes: 0,
+                    total: source_size,
+                    lines: Vec::new(),
+                    done: true,
+                    success: false,
+                });
+            }
+            Err(error.context("SQLite 数据库还原失败"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use auroradb_core::connection::types::{
+        ConnectionConfig, ConnectionRequest, PoolConfig, SafetyMode, SslConfig,
+    };
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "auroradb-sqlite-restore-{label}-{}-{nonce}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn create_database(path: &Path, table: &str, marker: &str) {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query(&format!("CREATE TABLE {table} (value TEXT NOT NULL)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!("INSERT INTO {table} (value) VALUES (?)"))
+            .bind(marker)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    fn sqlite_request(id: &str, path: &Path) -> ConnectionRequest {
+        ConnectionRequest {
+            config: ConnectionConfig {
+                id: id.to_string(),
+                name: id.to_string(),
+                driver: DriverKind::Sqlite,
+                host: String::new(),
+                port: 0,
+                database: Some(path.to_string_lossy().into_owned()),
+                username: String::new(),
+                password: String::new(),
+                pool_config: PoolConfig::default(),
+                ssl_config: SslConfig::default(),
+                safety_mode: SafetyMode::Off,
+            },
+            ssh_config: None,
+        }
+    }
+
+    fn event_sink() -> (ImportReporter, Arc<Mutex<Vec<ImportProgress>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let reporter = Arc::new(move |progress: ImportProgress| {
+            sink.lock().unwrap().push(progress);
+        });
+        (reporter, events)
+    }
+
+    #[tokio::test]
+    async fn sqlite_restore_replaces_data_and_reconnects() {
+        let dir = test_dir("success");
+        let target = dir.join("current.db");
+        let source = dir.join("backup.db");
+        create_database(&target, "old_rows", "old-value").await;
+        create_database(&source, "backup_rows", "from-backup").await;
+
+        let manager = ConnectionManager::new();
+        let connection_id = "sqlite-restore-success";
+        manager
+            .connect(sqlite_request(connection_id, &target))
+            .await
+            .unwrap();
+        let (reporter, events) = event_sink();
+
+        restore_database(
+            &manager,
+            connection_id,
+            &target.to_string_lossy(),
+            &source.to_string_lossy(),
+            Some(reporter),
+        )
+        .await
+        .unwrap();
+
+        // 通过还原后重新建立的 manager 连接查询，既验证文件内容，也验证重连成功。
+        let snapshot = manager.connection_snapshot(connection_id).await.unwrap();
+        let pool = snapshot.pool.as_sqlite("test").unwrap();
+        let value = sqlx::query_scalar::<_, String>("SELECT value FROM backup_rows")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(value, "from-backup");
+        let old_table_count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'old_rows'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(old_table_count, 0, "旧库表不应残留");
+
+        let (done, success, bytes, total) = {
+            let events = events.lock().unwrap();
+            let last = events.last().expect("应上报结束事件");
+            (last.done, last.success, last.bytes, last.total)
+        };
+        assert!(done);
+        assert!(success);
+        assert_eq!(bytes, total);
+
+        manager.disconnect(connection_id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_restore_rejects_invalid_file_without_touching_original() {
+        let dir = test_dir("invalid");
+        let target = dir.join("current.db");
+        let invalid = dir.join("invalid.db");
+        create_database(&target, "old_rows", "still-original").await;
+        std::fs::write(&invalid, b"this is definitely not a sqlite database").unwrap();
+
+        let manager = ConnectionManager::new();
+        let connection_id = "sqlite-restore-invalid";
+        manager
+            .connect(sqlite_request(connection_id, &target))
+            .await
+            .unwrap();
+        let (reporter, events) = event_sink();
+
+        let error = restore_database(
+            &manager,
+            connection_id,
+            &target.to_string_lossy(),
+            &invalid.to_string_lossy(),
+            Some(reporter),
+        )
+        .await
+        .expect_err("非法文件必须拒绝");
+        assert!(error.to_string().contains("SQLite"), "{error:#}");
+
+        let snapshot = manager.connection_snapshot(connection_id).await.unwrap();
+        let pool = snapshot.pool.as_sqlite("test").unwrap();
+        let value = sqlx::query_scalar::<_, String>("SELECT value FROM old_rows")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(value, "still-original", "非法备份不得改变原库");
+
+        let (reported_success, done, success) = {
+            let events = events.lock().unwrap();
+            let reported_success = events.iter().any(|event| event.done && event.success);
+            let last = events.last().expect("应上报结束事件");
+            (reported_success, last.done, last.success)
+        };
+        assert!(!reported_success, "失败时不得上报成功事件");
+        assert!(done);
+        assert!(!success);
+
+        manager.disconnect(connection_id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

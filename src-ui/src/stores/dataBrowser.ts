@@ -97,6 +97,8 @@ export interface SchemaColumnDiff {
   source: string | null
   target: string | null
   details: string[]
+  /** 字符列改数值列的数据兼容风险（只读提示，同步前请先清理目标库数据） */
+  data_conversion_risk?: boolean
 }
 
 export interface SchemaIndexDiff {
@@ -267,6 +269,8 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   const currentDatabase = ref<string>('')
   const currentTable = ref<string>('')
   const tableData = ref<DataQueryResponse | null>(null)
+  /** 当前 tableData 所属的连接/库/表；写操作必须与当前 Tab 一致 */
+  const tableDataContext = ref<{ connectionId: string; database: string; table: string } | null>(null)
   /** 表数据加载中（DataTable 工具栏据此切换「取消查询」按钮） */
   const loading = ref(false)
   /** 大表触底续页中：与整页加载区分，避免全屏遮罩闪烁 */
@@ -374,6 +378,12 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
    * 用序号丢弃过期响应，避免旧表数据覆盖当前表。
    */
   let tableLoadSeq = 0
+  /** 切换/恢复 Tab 时主动使未完成请求失效 */
+  function invalidateTableLoads() {
+    tableLoadSeq++
+    loading.value = false
+    loadingMore.value = false
+  }
 
   async function loadTableData(
     connectionId: string,
@@ -396,6 +406,9 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   ) {
     const seq = ++tableLoadSeq
     loading.value = true
+    // 新请求开始即让旧数据失去归属，避免加载失败后仍可编辑上一张表/上一代结果。
+    tableData.value = null
+    tableDataContext.value = null
     // 整表重新加载会作废进行中的续页，顺带复位续页状态，避免「加载中」卡死
     loadingMore.value = false
     currentDatabase.value = database
@@ -425,6 +438,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
       // 已有更新的请求发出，本次响应作废
       if (seq !== tableLoadSeq) return null
       tableData.value = result
+      tableDataContext.value = { connectionId, database, table }
       return result
     } catch (e) {
       // 过期请求的失败同样不打扰用户，交给最新请求的结果决定界面
@@ -458,6 +472,10 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   ) {
     const current = tableData.value
     if (!current || current.next_cursor == null) return null
+    const context = tableDataContext.value
+    if (!context || context.connectionId !== connectionId || context.database !== database || context.table !== table) {
+      return null
+    }
 
     const seq = ++tableLoadSeq
     loadingMore.value = true
@@ -770,6 +788,8 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     currentDatabase,
     currentTable,
     tableData,
+    tableDataContext,
+    invalidateTableLoads,
     loading,
     loadingMore,
     objectTreeLoading,

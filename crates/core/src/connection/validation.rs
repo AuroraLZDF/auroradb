@@ -28,10 +28,22 @@ pub fn validate_identifier(name: &str) -> Result<()> {
 }
 
 /// 转义 MySQL 字符串字面量
+///
+/// 单引号按 SQL 标准翻倍为 `''`，而不是 `\'`（H-11）：会话开启 `NO_BACKSLASH_ESCAPES`
+/// 时反斜杠不再是转义字符，`\'` 会被解析成「字面反斜杠 + 提前终止的引号」，含单引号的
+/// UPDATE/INSERT 直接语法报错甚至改变语义；而 `''` 在默认模式与 `NO_BACKSLASH_ESCAPES`
+/// 模式下都表示一个字面单引号，两种模式通用。
+///
+/// 反斜杠与控制字符仍按默认模式的转义序列输出（`\\`、`\n` 等）：会话层当前未读取
+/// sql_mode（全仓库无该信息，连接/会话/executor 层不便为此改造），转义点无法感知
+/// 模式，因此保留默认模式语义——默认模式下不转义反斜杠会把 `a\b` 之类值写错。
+/// 若会话恰好开启 `NO_BACKSLASH_ESCAPES`，含反斜杠/控制字符的值会被写成多一层的
+/// 字面文本（如 `a\b` 变成字面 `a\\b`），不会破坏语句结构、也不产生注入，仅该类值
+/// 不逐字节保真；单引号值的正确性则在两种模式下均成立。
 pub fn escape_string(value: &str) -> String {
     value
         .replace('\\', "\\\\")
-        .replace('\'', "\\'")
+        .replace('\'', "''")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
@@ -160,8 +172,29 @@ mod tests {
     #[test]
     fn test_escape_string() {
         assert_eq!(escape_string("hello"), "hello");
-        assert_eq!(escape_string("it's"), "it\\'s");
+        // 单引号翻倍为 ''（H-11）：默认模式下与 \' 等价；NO_BACKSLASH_ESCAPES 模式下
+        // \' 会变成字面反斜杠 + 提前终止的引号，'' 则两种模式都正确
+        assert_eq!(escape_string("it's"), "it''s");
+        // 默认模式下反斜杠是转义符，必须翻倍；NO_BACKSLASH_ESCAPES 模式下该值会
+        // 多一层字面反斜杠（不破坏语法，见 escape_string 文档）
         assert_eq!(escape_string("a\\b"), "a\\\\b");
+        // 字面内容 a\'b（反斜杠 + 单引号）：先翻倍反斜杠再翻倍单引号，
+        // 默认模式下回读为原值 a\'b
+        assert_eq!(escape_string("a\\'b"), "a\\\\''b");
+        // 控制字符维持默认模式转义序列
+        assert_eq!(escape_string("x\ny"), "x\\ny");
+        assert_eq!(escape_string("x\ry"), "x\\ry");
+        assert_eq!(escape_string("x\ty"), "x\\ty");
+        assert_eq!(escape_string("x\0y"), "x\\0y");
+    }
+
+    /// H-11 回归：NO_BACKSLASH_ESCAPES 会话下旧实现产出 `it\'s` 会把语句写坏；
+    /// 翻倍写法 `it''s` 在两种模式下都解析为 it's，`''` 组合不依赖 sql_mode 感知。
+    #[test]
+    fn test_escape_string_quote_doubling_valid_in_both_sql_modes() {
+        assert_eq!(escape_string("it's"), "it''s");
+        assert_eq!(escape_string("O'Brien"), "O''Brien");
+        assert_eq!(escape_string("a\\'b"), "a\\\\''b");
     }
 
     #[test]

@@ -55,10 +55,18 @@ export async function openDatabase(page: Page, database: string = FIXTURE.databa
     .locator('.database-item:not(.new-database)')
     .filter({ has: page.locator('.database-name', { hasText: database }) })
     .first()
-  await db.locator('.database-header').dblclick()
-  await expect(db.locator('.object-categories')).toBeVisible()
+  // 幂等展开：重复调用（多表 Tab 场景）时 dblclick 会把已展开的库折叠
+  const categories = db.locator('.object-categories')
+  if (!(await categories.isVisible())) {
+    await db.locator('.database-header').dblclick()
+  }
+  await expect(categories).toBeVisible()
 
-  await db.locator('.category-header').filter({ hasText: '表' }).click()
+  // 幂等展开「表」分类：已展开时再点一次会折叠
+  const tableItems = db.locator('.object-item')
+  if (!(await tableItems.first().isVisible())) {
+    await db.locator('.category-header').filter({ hasText: '表' }).click()
+  }
   await expect(db.locator('.object-item').filter({ hasText: FIXTURE.table })).toBeVisible()
 }
 

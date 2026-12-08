@@ -13,11 +13,12 @@ use crate::connection::driver::DriverKind;
 /// 自动补 database 会改变语义，因此只解析取得「可解析」标志，SQL 原样返回。
 pub fn rewrite_table_names(database: &str, sql: &str, driver: DriverKind) -> (String, bool) {
     use sqlparser::ast::{
-        CreateTableLikeKind, Ident, ObjectName, ObjectNamePart, ObjectType, Statement, VisitMut,
-        VisitorMut,
+        CreateTableLikeKind, Ident, ObjectName, ObjectNamePart, ObjectType, Query, Statement,
+        VisitMut, VisitorMut,
     };
     use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
     use sqlparser::parser::Parser;
+    use std::collections::HashSet;
     use std::ops::ControlFlow;
 
     if !driver.supports_db_prefix_rewrite() {
@@ -46,12 +47,61 @@ pub fn rewrite_table_names(database: &str, sql: &str, driver: DriverKind) -> (St
 
     struct TablePrefixer {
         database: String,
+        /// CTE 作用域栈：每进入一个带 WITH 的 Query，压入该层全部 CTE 名（小写归一）；
+        /// 离开该 Query 时弹出，作用域之外的表名恢复加前缀。
+        /// 查找时从栈顶（最内层）开始，内层同名 CTE 覆盖外层。
+        cte_scopes: Vec<HashSet<String>>,
+    }
+
+    impl TablePrefixer {
+        /// 单段表名是否命中当前作用域内的 CTE 名。
+        /// CTE 名与表别名一样按 MySQL 标识符规则不区分大小写，统一小写后比较。
+        fn is_cte_name(&self, relation: &ObjectName) -> bool {
+            if relation.0.len() != 1 {
+                return false;
+            }
+            let Some(ObjectNamePart::Identifier(ident)) = relation.0.first() else {
+                return false;
+            };
+            let name = ident.value.to_lowercase();
+            self.cte_scopes
+                .iter()
+                .rev()
+                .any(|scope| scope.contains(&name))
+        }
     }
 
     impl VisitorMut for TablePrefixer {
         type Break = ();
 
+        // 进入带 WITH 的 Query 时先收集本层全部 CTE 名（CTE body 内的嵌套 WITH
+        // 会在其自身的 pre_visit_query 中再压一层，作用域互不干扰）
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+            if let Some(with) = &query.with {
+                let names = with
+                    .cte_tables
+                    .iter()
+                    .map(|cte| cte.alias.name.value.to_lowercase())
+                    .collect();
+                self.cte_scopes.push(names);
+            }
+            ControlFlow::Continue(())
+        }
+
+        // 离开 WITH 作用域：弹出对应的 CTE 名集合，其后的同名表恢复加前缀
+        fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+            if query.with.is_some() {
+                self.cte_scopes.pop();
+            }
+            ControlFlow::Continue(())
+        }
+
         fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<Self::Break> {
+            // CTE 名在其作用域内优先于同名表（MySQL 中 CTE 会遮蔽同名表），
+            // 命中 CTE 名时不能加库前缀，否则 `FROM cte` 变成 `FROM db.cte` 直接报错
+            if self.is_cte_name(relation) {
+                return ControlFlow::Continue(());
+            }
             prefix_relation(relation, &self.database);
             ControlFlow::Continue(())
         }
@@ -78,6 +128,7 @@ pub fn rewrite_table_names(database: &str, sql: &str, driver: DriverKind) -> (St
         Ok(mut statements) => {
             let _ = statements.visit(&mut TablePrefixer {
                 database: database.to_string(),
+                cte_scopes: Vec::new(),
             });
             // CREATE TABLE ... LIKE/CLONE 的源表、DROP TABLE/VIEW 的目标表在 AST 中
             // 不是 relation 位置，visitor 不会访问到，需单独补前缀，
@@ -675,6 +726,75 @@ mod tests {
         );
         assert!(parsed);
         assert!(sql.contains("`mydb`.`users`"), "got: {sql}");
+    }
+
+    #[test]
+    fn test_rewrite_cte_reference_not_prefixed() {
+        // CTE 名不能加库前缀：否则 `FROM cte` 变成 `FROM db.cte` 报"表不存在"
+        let (sql, parsed) = rewrite_table_names(
+            "mydb",
+            "WITH cte AS (SELECT 1) SELECT * FROM cte",
+            DriverKind::MySql,
+        );
+        assert!(parsed);
+        assert!(!sql.contains("`mydb`.`cte`"), "got: {sql}");
+        assert!(sql.contains("FROM cte"), "got: {sql}");
+    }
+
+    #[test]
+    fn test_rewrite_real_table_inside_cte_still_prefixed() {
+        // CTE body 内引用的真实表仍要加前缀
+        let (sql, parsed) = rewrite_table_names(
+            "mydb",
+            "WITH cte AS (SELECT * FROM real_table) SELECT * FROM cte",
+            DriverKind::MySql,
+        );
+        assert!(parsed);
+        assert!(sql.contains("`mydb`.`real_table`"), "got: {sql}");
+        assert!(!sql.contains("`mydb`.`cte`"), "got: {sql}");
+    }
+
+    #[test]
+    fn test_rewrite_nested_with_scopes() {
+        // 嵌套 WITH：内层与外层 CTE 名都不加前缀
+        let (sql, parsed) = rewrite_table_names(
+            "mydb",
+            "WITH a AS (WITH b AS (SELECT 1) SELECT * FROM b) SELECT * FROM a",
+            DriverKind::MySql,
+        );
+        assert!(parsed);
+        assert!(!sql.contains("`mydb`.`a`"), "got: {sql}");
+        assert!(!sql.contains("`mydb`.`b`"), "got: {sql}");
+        assert!(sql.contains("FROM b"), "got: {sql}");
+        assert!(sql.contains("FROM a"), "got: {sql}");
+    }
+
+    #[test]
+    fn test_rewrite_cte_scope_restored_after_query() {
+        // WITH 作用域结束后的同名表恢复加前缀：第 2 条语句不受第 1 条 WITH 影响
+        let (sql, parsed) = rewrite_table_names(
+            "mydb",
+            "WITH cte AS (SELECT 1) SELECT * FROM cte; SELECT * FROM cte",
+            DriverKind::MySql,
+        );
+        assert!(parsed);
+        assert!(sql.contains("`mydb`.`cte`"), "got: {sql}");
+    }
+
+    #[test]
+    fn test_rewrite_inner_cte_shadows_outer_and_real_table_prefixed() {
+        // 同一 WITH 里的多个 CTE 相互可见；body 里的真实表仍加前缀；
+        // 内层与外层的 CTE 引用（含子查询中）一律不加前缀
+        let (sql, parsed) = rewrite_table_names(
+            "mydb",
+            "WITH cte AS (SELECT 1), outer_cte AS (SELECT * FROM real_table) \
+             SELECT * FROM outer_cte JOIN (SELECT * FROM cte) AS x ON 1 = 1",
+            DriverKind::MySql,
+        );
+        assert!(parsed);
+        assert!(sql.contains("`mydb`.`real_table`"), "got: {sql}");
+        assert!(!sql.contains("`mydb`.`cte`"), "got: {sql}");
+        assert!(!sql.contains("`mydb`.`outer_cte`"), "got: {sql}");
     }
 
     #[test]

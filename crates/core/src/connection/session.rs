@@ -9,11 +9,239 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Notify};
 use tokio::time::interval;
+
+/// 同一连接 ID 的建连、断开与 SQLite 文件替换串行化。
+///
+/// 连接表的读锁不能跨 `pool.close().await` 持有；仅先 remove 又会留下
+/// “替换途中另一个 connect 插入同 ID”的竞态，因此用独立的生命周期锁兜底。
+fn lifecycle_lock(connection_id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guards = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guards
+        .entry(connection_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+static SQLITE_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sqlite_sibling_path(database: &Path, label: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SQLITE_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = database
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "database.sqlite".to_string());
+    database.with_file_name(format!(
+        ".{file_name}.{label}.{}.{timestamp}.{seq}",
+        std::process::id()
+    ))
+}
+
+fn sqlite_sidecar_path(main_path: &Path, suffix: &str) -> PathBuf {
+    let mut os_string = main_path.as_os_str().to_os_string();
+    os_string.push(suffix);
+    PathBuf::from(os_string)
+}
+
+fn remove_file_quietly(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!("清理 SQLite 临时文件失败 {}：{}", path.display(), error),
+    }
+}
+
+fn sync_file(path: &Path) -> Result<()> {
+    File::open(path)
+        .with_context(|| format!("打开 SQLite 临时文件进行 fsync 失败：{}", path.display()))?
+        .sync_all()
+        .with_context(|| format!("fsync SQLite 临时文件失败：{}", path.display()))
+}
+
+fn sync_directory(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        match File::open(parent).and_then(|dir| dir.sync_all()) {
+            Ok(()) => {}
+            Err(error) => tracing::debug!(
+                "fsync SQLite 目录失败（不影响已完成的替换） {}：{}",
+                parent.display(),
+                error
+            ),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// 以只读方式打开候选备份，执行 `PRAGMA integrity_check`，再用 `VACUUM INTO`
+/// 生成独立、完整的临时副本。
+///
+/// 直接 `fs::copy` 一个处于 WAL 模式的在线库可能漏掉尚未检查点的内容；
+/// `VACUUM INTO` 由 SQLite 读取已提交视图，源库带 WAL 也能得到一致副本。
+async fn prepare_sqlite_restore_copy(source: &Path, destination: &Path) -> Result<()> {
+    if !source.is_file() {
+        return Err(anyhow!("SQLite 备份文件不存在：{}", source.display()));
+    }
+    let mut header = [0_u8; 16];
+    File::open(source)
+        .with_context(|| format!("读取 SQLite 备份文件失败：{}", source.display()))?
+        .read_exact(&mut header)
+        .map_err(|error| anyhow!("备份文件过小或无法读取，不是完整的 SQLite 数据库：{error}"))?;
+    if &header != b"SQLite format 3\0" {
+        return Err(anyhow!(
+            "备份文件不是合法的 SQLite 数据库（文件头不匹配）：{}",
+            source.display()
+        ));
+    }
+
+    let options = SqliteConnectOptions::new()
+        .filename(source)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(30));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(|error| anyhow!("无法打开备份文件（不是合法 SQLite 数据库）：{error}"))?;
+
+    let result = async {
+        let integrity_rows = sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+            .fetch_all(&pool)
+            .await
+            .context("执行备份库 integrity_check 失败")?;
+        if integrity_rows.len() != 1 || integrity_rows[0] != "ok" {
+            let detail = integrity_rows.join("；");
+            return Err(anyhow!("备份文件未通过 SQLite 完整性检查：{detail}"));
+        }
+
+        let destination_sql = destination.to_string_lossy();
+        sqlx::query("VACUUM INTO ?")
+            .bind(destination_sql.as_ref())
+            .execute(&pool)
+            .await
+            .context("生成 SQLite 还原临时副本失败")?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    pool.close().await;
+    result?;
+
+    sync_file(destination)?;
+
+    // 复制/整理后的文件也必须重新验证，避免磁盘写入异常或源 WAL 遗漏。
+    validate_sqlite_database(destination).await?;
+    Ok(())
+}
+
+async fn validate_sqlite_database(path: &Path) -> Result<()> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(30));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(|error| anyhow!("无法打开 SQLite 数据库 {}：{error}", path.display()))?;
+    let result = sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+        .fetch_all(&pool)
+        .await;
+    pool.close().await;
+
+    let rows = result.context("执行 SQLite integrity_check 失败")?;
+    if rows.len() == 1 && rows[0] == "ok" {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "SQLite 完整性检查未通过 {}：{}",
+            path.display(),
+            rows.join("；")
+        ))
+    }
+}
+
+fn copy_file_permissions(source: &Path, destination: &Path) {
+    match std::fs::metadata(source)
+        .and_then(|metadata| std::fs::set_permissions(destination, metadata.permissions()))
+    {
+        Ok(()) => {}
+        Err(error) => tracing::warn!(
+            "沿用原 SQLite 文件权限失败 {} -> {}：{}",
+            source.display(),
+            destination.display(),
+            error
+        ),
+    }
+}
+
+const SQLITE_FILE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// 将主库及其 WAL/SHM 一起改名；已成功移动的项通过 `moved_old` 记录，供失败回滚。
+fn move_sqlite_files(
+    main_path: &Path,
+    destination_main: &Path,
+    moved: &mut Vec<(PathBuf, PathBuf)>,
+) -> Vec<anyhow::Error> {
+    let mut errors = Vec::new();
+    for suffix in SQLITE_FILE_SUFFIXES {
+        let from = sqlite_sidecar_path(main_path, suffix);
+        if !from.exists() {
+            continue;
+        }
+        let to = sqlite_sidecar_path(destination_main, suffix);
+        match std::fs::rename(&from, &to) {
+            Ok(()) => moved.push((from, to)),
+            Err(error) => errors.push(anyhow!(
+                "移动 {} -> {} 失败：{error}",
+                from.display(),
+                to.display()
+            )),
+        }
+    }
+    errors
+}
+
+/// 逆序把已移动的旧文件改回原位置；每一项都独立尝试，避免首个失败阻断其余回滚。
+fn restore_sqlite_files(moved: &[(PathBuf, PathBuf)]) -> Vec<anyhow::Error> {
+    let mut errors = Vec::new();
+    for (original, backup) in moved.iter().rev() {
+        match std::fs::rename(backup, original) {
+            Ok(()) => {}
+            Err(error) => errors.push(anyhow!(
+                "恢复 {} -> {} 失败：{error}",
+                backup.display(),
+                original.display()
+            )),
+        }
+    }
+    errors
+}
+
+fn summarize_errors(errors: &[anyhow::Error]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("；")
+}
 
 /// 把配置里的 SSL 模式映射为 MySQL 驱动的枚举
 fn to_mysql_ssl_mode(mode: SslMode) -> MySqlSslMode {
@@ -117,6 +345,14 @@ fn build_pg_options(
 impl ConnectionManager {
     /// 建立连接
     pub async fn connect(&self, request: ConnectionRequest) -> Result<String> {
+        let id = request.config.id.clone();
+        let lifecycle = lifecycle_lock(&id);
+        let _lifecycle_guard = lifecycle.lock().await;
+        self.connect_inner(request).await
+    }
+
+    /// 调用方必须持有 `lifecycle_lock(&request.config.id)`。
+    async fn connect_inner(&self, request: ConnectionRequest) -> Result<String> {
         let id = request.config.id.clone();
 
         // 检查是否已存在
@@ -286,8 +522,11 @@ impl ConnectionManager {
             }
         };
 
-        // 测试连接
-        pool.ping().await?;
+        // 测试连接；失败时显式关池，避免半建立的池仍持有 SQLite 文件句柄。
+        if let Err(error) = pool.ping().await {
+            pool.close().await;
+            return Err(error.into());
+        }
 
         // 回查实际落地的数据库名：配置未填库时 PG 由服务端决定（默认与用户名同名），
         // 前端在连接节点上标注该值，避免把 schema 误当成数据库；
@@ -349,6 +588,9 @@ impl ConnectionManager {
                 }
                 return Err(anyhow!("连接 {} 已存在", id));
             }
+            // 查询登记条目先于连接可见：挂接本连接的在途镜像标志，
+            // 连接期间发起的查询通过同一登记条目共享代次与取消水位（H-04）
+            super::executor::init_query_registration(&id, managed.query_running.clone());
             connections.insert(id.clone(), managed);
         }
 
@@ -360,6 +602,17 @@ impl ConnectionManager {
     /// 连接表写锁只用于摘除条目，`pool.close().await` 与隧道关闭都放在锁外执行：
     /// 关池可能等待在途查询返回，持锁关闭会让其他连接的状态查询/执行全部阻塞。
     pub async fn disconnect(&self, connection_id: &str) -> Result<()> {
+        let lifecycle = lifecycle_lock(connection_id);
+        let _lifecycle_guard = lifecycle.lock().await;
+        self.disconnect_inner(connection_id).await
+    }
+
+    /// 调用方必须持有该连接的生命周期锁。
+    async fn disconnect_inner(&self, connection_id: &str) -> Result<()> {
+        // 摘除查询登记条目，避免计数与代次跨连接串线
+        //（在途票据仍持有条目的 Arc，结束时 Drop 安全递减）
+        super::executor::reset_query_registration(connection_id);
+
         let removed = {
             let mut connections = self.connections.write().await;
             connections.remove(connection_id)
@@ -406,6 +659,185 @@ impl ConnectionManager {
             pool.close().await;
         }
 
+        Ok(())
+    }
+
+    /// 用经过完整性校验的 SQLite 文件替换当前连接的数据库并重新建连。
+    ///
+    /// 调用期间会暂时摘除连接并关闭连接池，因此调用方应先提示用户停止查询/提交事务。
+    /// 旧主库会保留为同目录唯一的 `.bak...` 文件；旧 WAL/SHM 在重连成功后清理。
+    /// 任一步骤失败都会尝试恢复旧文件；重连失败同样返回 Err，绝不表示还原成功。
+    pub async fn replace_sqlite_database(
+        &self,
+        connection_id: &str,
+        source_path: &Path,
+    ) -> Result<()> {
+        let lifecycle = lifecycle_lock(connection_id);
+        let _lifecycle_guard = lifecycle.lock().await;
+
+        let config = {
+            let connections = self.connections.read().await;
+            let conn = connections
+                .get(connection_id)
+                .ok_or_else(|| anyhow!("连接 {} 不存在或已断开", connection_id))?;
+            if conn.config.driver != DriverKind::Sqlite {
+                return Err(anyhow!("仅 SQLite 连接支持整库文件还原"));
+            }
+            conn.config.clone()
+        };
+        let target_path = config
+            .database
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("SQLite 连接未配置数据库文件路径"))?;
+        if !target_path.is_file() {
+            return Err(anyhow!(
+                "当前 SQLite 数据库文件不存在：{}",
+                target_path.display()
+            ));
+        }
+
+        // 先在连接池之外验证并整理源文件，非法备份不会影响当前连接。
+        let staged_path = sqlite_sibling_path(&target_path, "restore-new");
+        remove_file_quietly(&staged_path);
+        if let Err(error) = prepare_sqlite_restore_copy(source_path, &staged_path).await {
+            remove_file_quietly(&staged_path);
+            return Err(error);
+        }
+        copy_file_permissions(&target_path, &staged_path);
+
+        // 通知在途查询取消：按代次推进取消水位并唤醒执行方（H-04）。
+        // 真正的物理连接由 pool.close() 等待归还后关闭；
+        // 连接表条目已先摘除，避免关闭期间新查询继续拿到旧池。
+        let had_running_query = super::executor::cancel_connection_queries(connection_id);
+        if had_running_query {
+            tracing::warn!("SQLite 还原前检测到在途查询，已请求取消：{connection_id}");
+        }
+
+        if let Err(error) = self.disconnect_inner(connection_id).await {
+            remove_file_quietly(&staged_path);
+            return Err(error.context("断开 SQLite 连接失败，未替换数据库"));
+        }
+
+        let backup_base = sqlite_sibling_path(&target_path, "bak");
+        let mut moved_old = Vec::new();
+        let move_errors = move_sqlite_files(&target_path, &backup_base, &mut moved_old);
+        if !move_errors.is_empty() {
+            let rollback_errors = restore_sqlite_files(&moved_old);
+            remove_file_quietly(&staged_path);
+            if !rollback_errors.is_empty() {
+                return Err(anyhow!(
+                    "移走旧 SQLite 文件失败：{}；旧文件回滚不完整，为避免混用 WAL/SHM 未重连：{}",
+                    summarize_errors(&move_errors),
+                    summarize_errors(&rollback_errors)
+                ));
+            }
+            let reconnect_error = self
+                .connect_inner(ConnectionRequest {
+                    config,
+                    ssh_config: None,
+                })
+                .await
+                .err()
+                .map(|error| format!("；恢复后重连失败：{error}"))
+                .unwrap_or_default();
+            return Err(anyhow!(
+                "移走旧 SQLite 文件失败：{}；旧文件已恢复{reconnect_error}",
+                summarize_errors(&move_errors)
+            ));
+        }
+
+        if let Err(install_error) = std::fs::rename(&staged_path, &target_path) {
+            let rollback_errors = restore_sqlite_files(&moved_old);
+            remove_file_quietly(&staged_path);
+            if !rollback_errors.is_empty() {
+                return Err(anyhow!(
+                    "安装还原数据库失败：{install_error}；旧文件回滚不完整，\
+                     为避免混用 WAL/SHM 未重连：{}",
+                    summarize_errors(&rollback_errors)
+                ));
+            }
+            let reconnect_error = self
+                .connect_inner(ConnectionRequest {
+                    config,
+                    ssh_config: None,
+                })
+                .await
+                .err()
+                .map(|error| format!("；恢复后重连失败：{error}"))
+                .unwrap_or_default();
+            return Err(anyhow!(
+                "安装还原数据库失败：{install_error}；旧文件已恢复{reconnect_error}"
+            ));
+        }
+        sync_directory(&target_path);
+
+        // 新库已经就位。只有用原配置成功重连后才能提交替换；否则删除新库及其
+        // 可能产生的 WAL/SHM，再把旧文件改名回来，避免新旧 WAL 混用。
+        if let Err(reconnect_error) = self
+            .connect_inner(ConnectionRequest {
+                config: config.clone(),
+                ssh_config: None,
+            })
+            .await
+        {
+            let mut cleanup_errors = Vec::new();
+            for suffix in SQLITE_FILE_SUFFIXES {
+                let path = sqlite_sidecar_path(&target_path, suffix);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => cleanup_errors.push(anyhow!(
+                        "清理失败的新库文件 {} 失败：{error}",
+                        path.display()
+                    )),
+                }
+            }
+            let rollback_errors = if cleanup_errors.is_empty() {
+                restore_sqlite_files(&moved_old)
+            } else {
+                tracing::error!("新库文件未清理干净，跳过旧库恢复与自动重连，避免 WAL/SHM 混用");
+                Vec::new()
+            };
+            if !cleanup_errors.is_empty() || !rollback_errors.is_empty() {
+                return Err(anyhow!(
+                    "SQLite 还原后重连失败：{reconnect_error}；自动回滚不完整，\
+                     为避免 WAL/SHM 混用已保持断开。新库清理错误：{}；旧库恢复错误：{}；\
+                     旧库备份：{}",
+                    summarize_errors(&cleanup_errors),
+                    summarize_errors(&rollback_errors),
+                    backup_base.display()
+                ));
+            }
+            let old_reconnect_error = self
+                .connect_inner(ConnectionRequest {
+                    config,
+                    ssh_config: None,
+                })
+                .await
+                .err()
+                .map(|error| format!("；旧库重连也失败：{error}"))
+                .unwrap_or_default();
+            return Err(anyhow!(
+                "SQLite 还原后重连失败：{reconnect_error}；新库已移除、旧库已恢复\
+                 {old_reconnect_error}"
+            ));
+        }
+
+        // 重连成功后旧 WAL/SHM 已无用途；保留旧主库作为恢复点。
+        for (original, backup) in &moved_old {
+            if original != &target_path {
+                remove_file_quietly(backup);
+            }
+        }
+        tracing::info!(
+            "SQLite 整库还原完成（连接 {}）：{}；旧主库保留在 {}",
+            connection_id,
+            target_path.display(),
+            backup_base.display()
+        );
         Ok(())
     }
 
@@ -615,7 +1047,12 @@ impl ConnectionManager {
         if txn_guard.is_some() {
             return Err(anyhow!("事务已在进行中，请先提交或回滚"));
         }
-        let txn = pool.begin().await.context("开始事务失败")?;
+        // BEGIN 也走与查询一致的取消/超时保护（审查遗留 R1-3）：等待池连接挂死时
+        // 可被取消请求中断、受 MAX_QUERY_DURATION 约束（H-08 纯 DML 迁移的 BEGIN
+        // 挂起即受此保护）；中断时事务尚未登记，无副作用。
+        let txn = super::executor::run_transaction_step(connection_id, pool.begin(), false)
+            .await
+            .context("开始事务失败")?;
         *txn_guard = Some(txn);
 
         Ok(())
@@ -629,10 +1066,15 @@ impl ConnectionManager {
             .ok_or_else(|| anyhow!("连接不存在: {}", connection_id))?;
 
         let mut txn_guard = conn.transaction.lock().await;
+        // 先 take 清理事务槽再执行（审查遗留 R1-3）：COMMIT 被取消/超时中断时
+        // 事务随 future 丢弃（sqlx Drop 自动回滚）、连接协议流破坏由 sqlx 关闭，
+        // 绝不复用半提交状态；中断并登记丢弃代次，cancel_query 据此回报前端。
         let txn = txn_guard
             .take()
             .ok_or_else(|| anyhow!("没有正在进行的事务"))?;
-        txn.commit().await.context("提交事务失败")?;
+        super::executor::run_transaction_step(connection_id, async { txn.commit().await }, true)
+            .await
+            .context("提交事务失败")?;
 
         Ok(())
     }
@@ -645,10 +1087,14 @@ impl ConnectionManager {
             .ok_or_else(|| anyhow!("连接不存在: {}", connection_id))?;
 
         let mut txn_guard = conn.transaction.lock().await;
+        // 先 take 清理事务槽再执行（审查遗留 R1-3）：ROLLBACK 被取消/超时中断时
+        // 与 COMMIT 同——事务随 future 丢弃、连接关闭，绝不复用半提交状态。
         let txn = txn_guard
             .take()
             .ok_or_else(|| anyhow!("没有正在进行的事务"))?;
-        txn.rollback().await.context("回滚事务失败")?;
+        super::executor::run_transaction_step(connection_id, async { txn.rollback().await }, true)
+            .await
+            .context("回滚事务失败")?;
 
         Ok(())
     }
@@ -682,6 +1128,10 @@ fn state_message(state: &ConnectionState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePool;
+
+    // 测试模块内 `super` 是 session 自身，connection 层的兄弟模块需上溯两层
+    use super::super::executor::reset_query_registration;
 
     fn ssl(mode: SslMode, ca: Option<&str>, cert: Option<&str>, key: Option<&str>) -> SslConfig {
         SslConfig {
@@ -767,5 +1217,153 @@ mod tests {
             state_message(&failed),
             "认证失败（MySQL 1045：Access denied）"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // 审查遗留 R1-3：手动事务 API（begin/commit/rollback_transaction）的取消/超时
+    // 保护——语句统一经 run_transaction_step（run_query 代次判定 + MAX_QUERY_DURATION）。
+    // 用 SQLite 内存池做端到端回归，不依赖外部数据库。
+    // -------------------------------------------------------------------------
+
+    /// 构造带 SQLite 内存池的连接条目，供手动事务 API 端到端单测；返回具体池句柄
+    /// 便于测试占用连接。
+    async fn sqlite_memory_connection(
+        manager: &ConnectionManager,
+        id: &str,
+        max_connections: u32,
+    ) -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max_connections)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let managed = ManagedConnection {
+            config: ConnectionConfig {
+                id: id.to_string(),
+                name: id.to_string(),
+                driver: DriverKind::Sqlite,
+                host: String::new(),
+                port: 0,
+                database: Some(":memory:".to_string()),
+                username: String::new(),
+                password: String::new(),
+                pool_config: PoolConfig::default(),
+                ssl_config: SslConfig::default(),
+                safety_mode: SafetyMode::Off,
+            },
+            pool: Some(AnyPool::Sqlite(pool.clone())),
+            current_database: None,
+            state: ConnectionState::Connected,
+            connected_at: Some(Instant::now()),
+            last_error: None,
+            heartbeat_handle: None,
+            transaction: Arc::new(Mutex::new(None)),
+            query_cancel: Arc::new(AtomicBool::new(false)),
+            query_notify: Arc::new(Notify::new()),
+            query_running: Arc::new(AtomicBool::new(false)),
+            session: Arc::new(Mutex::new(None)),
+            pg_session: Arc::new(Mutex::new(None)),
+            metadata_cache: Arc::new(Mutex::new(HashMap::new())),
+            tunnel: None,
+            tls_disabled: false,
+        };
+        manager
+            .connections
+            .write()
+            .await
+            .insert(id.to_string(), managed);
+        reset_query_registration(id);
+        pool
+    }
+
+    /// 手动事务 API 正常路径回归：begin/commit/rollback 均已接入查询级的代次登记
+    /// 与超时保护（run_transaction_step），重复 BEGIN 与无事务收尾的报错约定不变。
+    #[tokio::test]
+    async fn manual_transaction_round_trip_uses_query_protection() {
+        let id = format!("r13-manual-txn-{}", std::process::id());
+        let manager = ConnectionManager::new();
+        let _pool = sqlite_memory_connection(&manager, &id, 2).await;
+
+        manager.begin_transaction(&id).await.unwrap();
+        assert!(
+            manager
+                .begin_transaction(&id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("已在进行中"),
+            "重复 BEGIN 报错约定不变"
+        );
+        manager.commit_transaction(&id).await.unwrap();
+        manager.begin_transaction(&id).await.unwrap();
+        manager.rollback_transaction(&id).await.unwrap();
+        assert!(
+            manager
+                .commit_transaction(&id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("没有正在进行的事务"),
+            "无事务 COMMIT 报错约定不变"
+        );
+        assert!(
+            manager
+                .rollback_transaction(&id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("没有正在进行的事务"),
+            "无事务 ROLLBACK 报错约定不变"
+        );
+
+        reset_query_registration(&id);
+    }
+
+    /// R1-3 核心场景：等待池连接的 BEGIN 可被取消。占住 max=1 的内存池唯一连接，
+    /// BEGIN 只能在 acquire 上挂起；旧实现无取消保护会一直挂死（H-08 纯 DML 迁移
+    /// 即受此影响），现在 cancel_query 应能中断它，且事务槽不残留、连接可复用。
+    #[tokio::test]
+    async fn begin_transaction_is_cancellable_while_waiting_for_pool_connection() {
+        let id = format!("r13-begin-cancel-{}", std::process::id());
+        let manager = Arc::new(ConnectionManager::new());
+        let pool = sqlite_memory_connection(&manager, &id, 1).await;
+        // 占住唯一物理连接，BEGIN 只能等待取连接（此等待阶段可被取消/超时保护）
+        let _held = pool.acquire().await.unwrap();
+
+        let handle = {
+            let manager = manager.clone();
+            let id = id.clone();
+            tokio::spawn(async move { manager.begin_transaction(&id).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // BEGIN 已登记查询票据（在途计数 1），取消按代次生效；BEGIN 尚未登记
+        // 会话事务，取消不回报事务回滚
+        assert!(!manager.cancel_query(&id).await.unwrap());
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("取消"),
+            "挂起的 BEGIN 应被取消中断: {err:#}"
+        );
+
+        // 被取消的 BEGIN 无副作用：事务槽不残留，连接可正常开启下一个事务
+        assert!(
+            manager
+                .connections
+                .read()
+                .await
+                .get(&id)
+                .unwrap()
+                .transaction
+                .lock()
+                .await
+                .is_none(),
+            "被取消的 BEGIN 不得残留事务槽"
+        );
+        drop(_held);
+        manager.begin_transaction(&id).await.unwrap();
+        manager.rollback_transaction(&id).await.unwrap();
+
+        reset_query_registration(&id);
     }
 }

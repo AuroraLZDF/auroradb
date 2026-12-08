@@ -6,8 +6,12 @@
 //!
 //! 优先用 sqlparser 解析；遇到 MySQL 特有语法解析失败时，退化为首关键字判断。
 
+use std::ops::ControlFlow;
+
 use anyhow::{anyhow, Result};
-use sqlparser::ast::{Query, SetExpr, Statement};
+use sqlparser::ast::{
+    Expr, Query, Select, SetExpr, Statement, UtilityOption, Value, Visit, Visitor,
+};
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
@@ -256,7 +260,7 @@ fn check_statements(mode: SafetyMode, statements: &[Statement]) -> Result<()> {
                 }
             }
             SafetyMode::Safe => {
-                if is_unconditional_write(statement) {
+                if is_safe_mode_blocked_statement(statement) {
                     return Err(anyhow!(SAFE_MODE_MESSAGE));
                 }
             }
@@ -269,10 +273,21 @@ fn check_statements(mode: SafetyMode, statements: &[Statement]) -> Result<()> {
 /// 只读模式允许的语句：查询、元数据查询、会话/事务控制
 fn is_read_only(statement: &Statement) -> bool {
     match statement {
-        // sqlparser 会把 `WITH ... DELETE/UPDATE` 解析成 Query { body: Delete/Update }，须递归检查查询体
+        // CTE、集合运算和子查询都由 visitor 递归检查，不能只看 query.body。
         Statement::Query(query) => is_read_only_query(query),
-        Statement::Explain { .. }
-        | Statement::ExplainTable { .. }
+        Statement::Explain {
+            analyze,
+            options,
+            statement: explained,
+            ..
+        } => match explain_analyze_state(*analyze, options.as_deref()) {
+            // 不带 ANALYZE 的 EXPLAIN 只生成计划，不执行内部语句，保持既有行为。
+            Some(false) => true,
+            Some(true) => is_read_only(explained),
+            // 无法确认 EXPLAIN 是否会实际执行时按 fail-closed 处理。
+            None => false,
+        },
+        Statement::ExplainTable { .. }
         | Statement::ShowFunctions { .. }
         | Statement::ShowVariable { .. }
         | Statement::ShowStatus { .. }
@@ -300,43 +315,141 @@ fn is_read_only(statement: &Statement) -> bool {
 }
 
 fn is_read_only_query(query: &Query) -> bool {
-    is_read_only_set_expr(&query.body)
+    let mut visitor = QuerySafetyVisitor { read_only: true };
+    matches!(query.visit(&mut visitor), ControlFlow::Continue(()))
 }
 
-fn is_read_only_set_expr(expr: &SetExpr) -> bool {
-    match expr {
-        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => true,
-        SetExpr::Query(query) => is_read_only_query(query),
-        SetExpr::SetOperation { left, right, .. } => {
-            is_read_only_set_expr(left) && is_read_only_set_expr(right)
+/// 安全模式下需拦截的语句：不带 WHERE 的 UPDATE/DELETE、SELECT INTO 新表，
+/// 以及会实际执行写语句的 EXPLAIN ANALYZE。
+fn is_safe_mode_blocked_statement(statement: &Statement) -> bool {
+    if let Statement::Explain {
+        analyze,
+        options,
+        statement: explained,
+        ..
+    } = statement
+    {
+        return match explain_analyze_state(*analyze, options.as_deref()) {
+            // 普通 EXPLAIN 不执行内部语句，保持原有放行行为。
+            Some(false) => false,
+            // EXPLAIN ANALYZE 会真正执行内部语句；Safe 模式同样不允许借它执行写操作。
+            Some(true) => !is_read_only(explained),
+            None => true,
+        };
+    }
+
+    let mut visitor = QuerySafetyVisitor { read_only: false };
+    matches!(statement.visit(&mut visitor), ControlFlow::Break(()))
+}
+
+/// 返回 EXPLAIN 是否启用 ANALYZE；`None` 表示选项无法静态确认，调用方应拒绝。
+///
+/// PostgreSQL 将 `EXPLAIN (ANALYZE ...)` 放在 `options` 中，而 MySQL 的
+/// `EXPLAIN ANALYZE` 使用 `analyze` 标志。多个选项按最保守结果处理。
+fn explain_analyze_state(analyze: bool, options: Option<&[UtilityOption]>) -> Option<bool> {
+    let mut enabled = analyze;
+    if let Some(options) = options {
+        for option in options {
+            if !option.name.value.eq_ignore_ascii_case("ANALYZE") {
+                continue;
+            }
+            match explain_boolean_option(option.arg.as_ref()) {
+                Some(true) => enabled = true,
+                Some(false) => {}
+                None => return None,
+            }
         }
-        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => false,
+    }
+    Some(enabled)
+}
+
+fn explain_boolean_option(expr: Option<&Expr>) -> Option<bool> {
+    // `ANALYZE` 不带参数时默认开启；带参数但无法识别时由调用方拒绝。
+    let Some(expr) = expr else {
+        return Some(true);
+    };
+    match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Boolean(value) => Some(*value),
+            // PostgreSQL 的布尔选项也接受 1/0；无法识别的值一律视为未知。
+            Value::Number(value, _) if value == "1" => Some(true),
+            Value::Number(value, _) if value == "0" => Some(false),
+            _ => None,
+        },
+        Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("TRUE") => Some(true),
+        Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("ON") => Some(true),
+        Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("FALSE") => Some(false),
+        Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("OFF") => Some(false),
+        _ => None,
     }
 }
 
-/// 安全模式下需拦截的语句：不带 WHERE 的 UPDATE/DELETE
-fn is_unconditional_write(statement: &Statement) -> bool {
-    match statement {
-        Statement::Update(update) => update.selection.is_none(),
-        Statement::Delete(delete) => delete.selection.is_none(),
-        Statement::Query(query) => set_expr_has_unconditional_write(&query.body),
-        _ => false,
+/// 遍历 Query/Statement 的所有子节点，避免漏掉 CTE、子查询和集合运算中的写操作。
+struct QuerySafetyVisitor {
+    /// true：只读模式，拒绝所有 DML 和任意 SELECT INTO；
+    /// false：Safe 模式，仅拒绝无 WHERE 的 UPDATE/DELETE 和 INTO 新表。
+    read_only: bool,
+}
+
+impl QuerySafetyVisitor {
+    fn is_variable_into(expr: &Expr) -> bool {
+        match expr {
+            // sqlparser 的 MySQL 方言会把 `@name` 解析成裸标识符，其他路径可能
+            // 解析成 Placeholder；加引号的 `@name` 是表名，不能当作变量。
+            Expr::Identifier(ident) => {
+                ident.quote_style.is_none()
+                    && ident.value.starts_with('@')
+                    && !ident.value.starts_with("@@")
+            }
+            Expr::Value(value) => match &value.value {
+                Value::Placeholder(name) => name.starts_with('@') && !name.starts_with("@@"),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 }
 
-fn set_expr_has_unconditional_write(expr: &SetExpr) -> bool {
-    match expr {
-        SetExpr::Update(statement) => {
-            matches!(statement, Statement::Update(update) if update.selection.is_none())
+impl Visitor for QuerySafetyVisitor {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        match statement {
+            Statement::Update(update) => {
+                if self.read_only || update.selection.is_none() {
+                    return ControlFlow::Break(());
+                }
+            }
+            Statement::Delete(delete) => {
+                if self.read_only || delete.selection.is_none() {
+                    return ControlFlow::Break(());
+                }
+            }
+            // 这些节点若出现在查询/CTE 内部，本身就是写操作；只读模式一律拒绝。
+            Statement::Insert(_) | Statement::Merge(_) if self.read_only => {
+                return ControlFlow::Break(());
+            }
+            _ if self.read_only => return ControlFlow::Break(()),
+            _ => {}
         }
-        SetExpr::Delete(statement) => {
-            matches!(statement, Statement::Delete(delete) if delete.selection.is_none())
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        let Some(into) = &select.into else {
+            return ControlFlow::Continue(());
+        };
+
+        if self.read_only
+            || into.targets.is_empty()
+            || into
+                .targets
+                .iter()
+                .any(|target| !Self::is_variable_into(target))
+        {
+            return ControlFlow::Break(());
         }
-        SetExpr::Query(query) => set_expr_has_unconditional_write(&query.body),
-        SetExpr::SetOperation { left, right, .. } => {
-            set_expr_has_unconditional_write(left) || set_expr_has_unconditional_write(right)
-        }
-        _ => false,
+        ControlFlow::Continue(())
     }
 }
 
@@ -349,13 +462,19 @@ fn check_by_keyword(mode: SafetyMode, sql: &str) -> Result<()> {
         }
 
         let keyword = leading_keyword(statement);
+        // EXPLAIN 解析失败时无法确认 ANALYZE 选项及内部语句；只要出现 ANALYZE
+        // 就按可能实际执行处理，不能继续沿用普通 EXPLAIN 的放行规则。
+        let explain_analyze = keyword == "EXPLAIN" && contains_keyword(statement, "ANALYZE");
         match mode {
             SafetyMode::ReadOnly => {
-                if !READ_ONLY_KEYWORDS.contains(&keyword.as_str()) {
+                if explain_analyze || !READ_ONLY_KEYWORDS.contains(&keyword.as_str()) {
                     return Err(anyhow!(READ_ONLY_MESSAGE));
                 }
             }
             SafetyMode::Safe => {
+                if explain_analyze {
+                    return Err(anyhow!(SAFE_MODE_MESSAGE));
+                }
                 let is_write = keyword == "UPDATE" || keyword == "DELETE";
                 if is_write && !contains_keyword(statement, "WHERE") {
                     return Err(anyhow!(SAFE_MODE_MESSAGE));
@@ -499,6 +618,12 @@ fn contains_keyword(sql: &str, keyword: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_single_statement_parses(driver: DriverKind, sql: &str) {
+        let statements = parse_statements(driver, sql)
+            .unwrap_or_else(|error| panic!("should parse {sql}: {error}"));
+        assert_eq!(statements.len(), 1, "expected one statement: {sql}");
+    }
 
     #[test]
     fn off_allows_everything() {
@@ -646,6 +771,155 @@ mod tests {
         let sql = "WITH c AS (SELECT 1) SELECT * FROM c";
         assert!(enforce(SafetyMode::ReadOnly, sql).is_ok());
         assert!(enforce(SafetyMode::Safe, sql).is_ok());
+    }
+
+    #[test]
+    fn postgres_cte_writes_are_checked_recursively() {
+        for sql in [
+            "WITH x AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM x",
+            "WITH x AS (UPDATE t SET a = 1 WHERE id = 1 RETURNING *) SELECT * FROM x",
+        ] {
+            assert_single_statement_parses(DriverKind::Postgres, sql);
+            assert_eq!(
+                enforce_for(SafetyMode::ReadOnly, sql, DriverKind::Postgres)
+                    .unwrap_err()
+                    .to_string(),
+                READ_ONLY_MESSAGE,
+                "read-only should block: {sql}"
+            );
+            assert!(
+                enforce_for(SafetyMode::Safe, sql, DriverKind::Postgres).is_ok(),
+                "safe should allow constrained CTE write: {sql}"
+            );
+        }
+
+        for sql in [
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+            "WITH x AS (UPDATE t SET a = 1 RETURNING *) SELECT * FROM x",
+            "WITH first_cte AS (SELECT 1), x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+            "WITH x AS (WITH y AS (DELETE FROM t RETURNING *) SELECT * FROM y) SELECT * FROM x",
+        ] {
+            assert_single_statement_parses(DriverKind::Postgres, sql);
+            assert!(
+                enforce_for(SafetyMode::ReadOnly, sql, DriverKind::Postgres).is_err(),
+                "read-only should block: {sql}"
+            );
+            assert_eq!(
+                enforce_for(SafetyMode::Safe, sql, DriverKind::Postgres)
+                    .unwrap_err()
+                    .to_string(),
+                SAFE_MODE_MESSAGE,
+                "safe should block unconditional CTE write: {sql}"
+            );
+        }
+
+        for sql in [
+            "WITH x AS (INSERT INTO t (a) VALUES (1) RETURNING *) SELECT * FROM x",
+            "WITH x AS (MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE RETURNING *) SELECT * FROM x",
+        ] {
+            assert_single_statement_parses(DriverKind::Postgres, sql);
+            assert!(
+                enforce_for(SafetyMode::ReadOnly, sql, DriverKind::Postgres).is_err(),
+                "read-only should block: {sql}"
+            );
+            assert!(
+                enforce_for(SafetyMode::Safe, sql, DriverKind::Postgres).is_ok(),
+                "safe retains existing INSERT/MERGE semantics: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_into_table_is_blocked() {
+        for sql in [
+            "SELECT * INTO new_t FROM t",
+            "SELECT * INTO TEMP TABLE new_t FROM t",
+            "SELECT id INTO new_t FROM t UNION SELECT id FROM other_t",
+        ] {
+            assert_single_statement_parses(DriverKind::Postgres, sql);
+            assert_eq!(
+                enforce_for(SafetyMode::ReadOnly, sql, DriverKind::Postgres)
+                    .unwrap_err()
+                    .to_string(),
+                READ_ONLY_MESSAGE,
+                "read-only should block: {sql}"
+            );
+            assert_eq!(
+                enforce_for(SafetyMode::Safe, sql, DriverKind::Postgres)
+                    .unwrap_err()
+                    .to_string(),
+                SAFE_MODE_MESSAGE,
+                "safe should block: {sql}"
+            );
+        }
+
+        for driver in [DriverKind::MySql, DriverKind::Postgres, DriverKind::Sqlite] {
+            assert!(enforce_for(SafetyMode::ReadOnly, "SELECT * FROM t", driver).is_ok());
+            assert!(enforce_for(SafetyMode::Safe, "SELECT * FROM t", driver).is_ok());
+        }
+    }
+
+    #[test]
+    fn mysql_select_into_user_variables_is_not_a_table_write() {
+        let sql = "SELECT id, name INTO @id, @name FROM t WHERE id = 1";
+        assert_single_statement_parses(DriverKind::MySql, sql);
+        assert!(enforce(SafetyMode::ReadOnly, sql).is_err());
+        assert!(
+            enforce(SafetyMode::Safe, sql).is_ok(),
+            "variable SELECT INTO should not be treated as a new table"
+        );
+    }
+
+    #[test]
+    fn explain_analyze_writes_are_blocked() {
+        for sql in [
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "EXPLAIN ANALYZE DELETE FROM t WHERE id = 1",
+            "EXPLAIN ANALYZE UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE INSERT INTO t (a) VALUES (1)",
+            "EXPLAIN ANALYZE CREATE TABLE new_t AS SELECT * FROM t",
+            "EXPLAIN (ANALYZE) DELETE FROM t WHERE id = 1",
+            "EXPLAIN (ANALYZE TRUE) DELETE FROM t WHERE id = 1",
+        ] {
+            assert_single_statement_parses(DriverKind::Postgres, sql);
+            assert_eq!(
+                enforce_for(SafetyMode::ReadOnly, sql, DriverKind::Postgres)
+                    .unwrap_err()
+                    .to_string(),
+                READ_ONLY_MESSAGE,
+                "read-only should block: {sql}"
+            );
+            assert_eq!(
+                enforce_for(SafetyMode::Safe, sql, DriverKind::Postgres)
+                    .unwrap_err()
+                    .to_string(),
+                SAFE_MODE_MESSAGE,
+                "safe should block: {sql}"
+            );
+        }
+
+        for sql in [
+            "EXPLAIN SELECT * FROM t",
+            "EXPLAIN ANALYZE SELECT * FROM t",
+            "EXPLAIN (ANALYZE TRUE) SELECT * FROM t",
+        ] {
+            assert_single_statement_parses(DriverKind::Postgres, sql);
+            assert!(
+                enforce_for(SafetyMode::ReadOnly, sql, DriverKind::Postgres).is_ok(),
+                "read-only should allow: {sql}"
+            );
+            assert!(enforce_for(SafetyMode::Safe, sql, DriverKind::Postgres).is_ok());
+        }
+
+        // 显式关闭 ANALYZE 时不会执行内部 DELETE，可保持普通 EXPLAIN 的放行语义。
+        let sql = "EXPLAIN (ANALYZE FALSE) DELETE FROM t";
+        assert_single_statement_parses(DriverKind::Postgres, sql);
+        assert!(enforce_for(SafetyMode::ReadOnly, sql, DriverKind::Postgres).is_ok());
+        assert!(enforce_for(SafetyMode::Safe, sql, DriverKind::Postgres).is_ok());
+
+        // 解析失败的 EXPLAIN ANALYZE 也不能退回普通 EXPLAIN 的放行逻辑。
+        assert!(check_by_keyword(SafetyMode::ReadOnly, "EXPLAIN ANALYZE UNKNOWN WRITE").is_err());
+        assert!(check_by_keyword(SafetyMode::Safe, "EXPLAIN ANALYZE UNKNOWN WRITE").is_err());
     }
 
     #[test]

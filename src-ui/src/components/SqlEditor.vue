@@ -63,7 +63,7 @@
             :options="databaseOptions"
             :disabled="isPostgres"
             :placeholder="t('sqlEditor.selectDatabase')"
-            @update:model-value="manualSelectedDatabase = $event"
+            @update:model-value="onDatabaseChange"
           />
         </div>
       </div>
@@ -340,6 +340,8 @@ const props = defineProps<{
   tabId?: string
   /** 本 Tab 绑定的连接 id；为空时回退全局当前连接 */
   connectionId?: string
+  /** 本 Tab 绑定的数据库/schema；历史重跑和草稿恢复必须使用它 */
+  database?: string
 }>()
 
 // 确保 store 中存在这个 tab 的内容记录
@@ -358,6 +360,12 @@ const sql = computed({
 })
 
 const loading = ref(false)
+// 执行代次（H-06）：每轮执行开始时递增，卸载时立即失效。
+// 旧的慢执行凭代次判断自己已过期：停止执行后续语句，且不再写任何 store/缓存状态，
+// 避免覆盖新一轮执行的结果，或组件卸载（SQL 视图 v-if 切走）后仍向 Pinia 缓存写入
+const execGeneration = ref(0)
+// 组件是否已卸载（onUnmounted 置位），与代次一起校验
+let execUnmounted = false
 // 查询执行超过一定时间才显示「取消」，避免快速查询时按钮闪现
 const showCancel = ref(false)
 let cancelTimer: ReturnType<typeof setTimeout> | undefined
@@ -479,27 +487,35 @@ const effectiveConnection = computed(() => {
 // 当前连接是否为 PostgreSQL（PG 的「库」在连接时固定，下拉里这一层应为 schema）
 const isPostgres = computed(() => effectiveConnection.value?.driver === 'postgres')
 
-// 默认选中当前正在浏览的数据库
+// 默认使用 Tab 创建/历史记录时绑定的库；只有未绑定的新 Tab 才回退当前浏览库。
 const selectedDatabase = computed(() => {
-  // 如果有手动选择的值，优先使用
-  if (manualSelectedDatabase.value) {
-    return manualSelectedDatabase.value
-  }
-  // PostgreSQL 的库在连接时固定，不使用侧栏残留的库/模式名
-  if (isPostgres.value) {
-    return ''
-  }
-  // 否则使用当前浏览的数据库
-  return browserStore.currentDatabase || ''
+  if (manualSelectedDatabase.value) return manualSelectedDatabase.value
+  // 所有新建/恢复 Tab 都已规范化为明确字符串；不再读取会跨连接变化的全局库。
+  return props.database || ''
 })
 
 // 手动选择的数据库（用户通过下拉框选择）
 const manualSelectedDatabase = ref('')
+// 组件以 tabId 为 key 重挂载（切到对象页再切回、切换 Tab）时会丢失组件内存状态，
+// 而手动选择只写入了 editorTabs store（MainContent 的 tab 对象不回写），因此重挂载
+// 时必须从 store 恢复该 Tab 已绑定的库，否则用户已选的数据库会"失效"。
+if (props.tabId) {
+  const boundDatabase = editorTabs.tabs[props.tabId]?.database
+  if (boundDatabase) manualSelectedDatabase.value = boundDatabase
+}
 
-// 当前用于补全 / 执行的库名
-const currentDatabaseName = computed(
-  () => selectedDatabase.value || browserStore.currentDatabase || ''
-)
+function onDatabaseChange(database: string) {
+  manualSelectedDatabase.value = database
+  if (props.tabId) {
+    editorTabs.setTarget(props.tabId, {
+      connectionId: effectiveConnectionId.value,
+      database,
+    })
+  }
+}
+
+// 当前用于补全 / 执行的库名；不再用全局 currentDatabase 兜底覆盖 Tab 绑定。
+const currentDatabaseName = computed(() => selectedDatabase.value || '')
 
 /**
  * 解析本次执行要用的库名。
@@ -507,13 +523,9 @@ const currentDatabaseName = computed(
  * 都为空说明用户还没选库，此时不应擅自回落到系统库 mysql。
  */
 function resolveDatabase(): string {
-  if (isPostgres.value) return manualSelectedDatabase.value
-  return (
-    selectedDatabase.value ||
-    browserStore.currentDatabase ||
-    effectiveConnection.value?.database ||
-    ''
-  )
+  // 只使用 Tab 创建时绑定或用户手动选择的库，不再回退全局浏览状态。
+  if (manualSelectedDatabase.value) return manualSelectedDatabase.value
+  return props.database || ''
 }
 
 watch(
@@ -792,6 +804,11 @@ async function executeQuery() {
   // 后返回的旧结果可能覆盖新结果，这里直接忽略
   if (loading.value) return
 
+  // 本次执行的代次（H-06）：卸载或新一轮执行都会使其过期
+  const generation = ++execGeneration.value
+  /** 已卸载或出现更新一轮执行时，本次循环必须停止且不再写任何状态 */
+  const isStale = () => execUnmounted || generation !== execGeneration.value
+
   // MySQL 必须有库名才能执行（后端会校验），没有可用库时提示用户先选库，
   // 避免静默落到系统库 mysql 上
   if (!isPostgres.value && !resolveDatabase()) {
@@ -806,6 +823,8 @@ async function executeQuery() {
   let paramValues: Record<string, string> | null = null
   if (paramNames.length > 0) {
     paramValues = await requestSqlParams(paramNames, presetParams.value)
+    // 等待参数弹窗期间组件可能已卸载：代次过期则放弃执行，不写任何状态
+    if (isStale()) return
     presetParams.value = undefined
     if (!paramValues) return
   }
@@ -824,6 +843,9 @@ async function executeQuery() {
       return
     }
   }
+
+  // 等待安全确认期间可能已卸载：代次过期则放弃执行，不写任何状态
+  if (isStale()) return
 
   setLoading(true)
   error.value = ''
@@ -856,12 +878,16 @@ async function executeQuery() {
   try {
     const outcomes: StatementOutcome[] = []
     for (const statement of statements) {
+      // 每步执行前校验代次：已卸载或代次失效则停止后续语句
+      if (isStale()) break
       try {
         const response = await connStore.executeSql(
           effectiveConnectionId.value,
           databaseName,
           statement,
         ) as QueryResultPayload
+        // 语句结果写入前校验代次：过期则丢弃本条结果并停止，不写任何状态
+        if (isStale()) break
         outcomes.push({ sql: statement, result: response, error: '' })
 
         if (isSchemaChangingStatement(statement)) schemaChanged = true
@@ -871,9 +897,13 @@ async function executeQuery() {
           if (used) {
             databaseName = used
             usedDatabase = used
+            manualSelectedDatabase.value = used
+            if (props.tabId) editorTabs.setTarget(props.tabId, { database: used })
           }
         }
       } catch (e) {
+        // 代次过期同样放弃本条错误结果，停止执行后续语句，不写任何状态
+        if (isStale()) break
         const message = String(e)
         const isCancelled = message.includes('用户取消')
         outcomes.push({
@@ -887,45 +917,49 @@ async function executeQuery() {
       }
     }
 
-    statementOutcomes.value = outcomes
-    if (props.tabId) browserStore.setQueryStatements(props.tabId, outcomes)
-    // 有失败/取消时定位到那条语句，保证错误不会被前面的成功结果挡住
-    const failureIndex = outcomes.findIndex(outcome => outcome.error || outcome.cancelled)
-    const failure = failureIndex >= 0 ? outcomes[failureIndex] : undefined
-    selectStatement(failureIndex >= 0 ? failureIndex : 0)
+    // 代次过期（已卸载或新一轮执行）：丢弃已执行的部分结果，不再写任何 store/缓存状态
+    if (!isStale()) {
+      statementOutcomes.value = outcomes
+      if (props.tabId) browserStore.setQueryStatements(props.tabId, outcomes)
+      // 有失败/取消时定位到那条语句，保证错误不会被前面的成功结果挡住
+      const failureIndex = outcomes.findIndex(outcome => outcome.error || outcome.cancelled)
+      const failure = failureIndex >= 0 ? outcomes[failureIndex] : undefined
+      selectStatement(failureIndex >= 0 ? failureIndex : 0)
 
-    // 执行失败：把数据库报的错误行号换算成整段文本的行号，跳转并高亮
-    if (failure?.error) {
-      highlightStatementError(sourceSql, statementOffsets[failureIndex] ?? 0, failure.error)
-    }
+      // 执行失败：把数据库报的错误行号换算成整段文本的行号，跳转并高亮
+      if (failure?.error) {
+        highlightStatementError(sourceSql, statementOffsets[failureIndex] ?? 0, failure.error)
+      }
 
-    const totalMs = outcomes.reduce((sum, outcome) => sum + (outcome.result?.execution_time_ms ?? 0), 0)
-    const firstResult = outcomes.find(outcome => outcome.result)?.result
-    recordHistory(!failure, failure?.error, totalMs, {
-      sqlText: templateSql,
-      params: paramValues ?? undefined,
-      rowsReturned: firstResult?.rows_returned,
-      rowsAffected: firstResult?.rows_affected,
-    })
+      const totalMs = outcomes.reduce((sum, outcome) => sum + (outcome.result?.execution_time_ms ?? 0), 0)
+      const firstResult = outcomes.find(outcome => outcome.result)?.result
+      recordHistory(!failure, failure?.error, totalMs, {
+        sqlText: templateSql,
+        params: paramValues ?? undefined,
+        rowsReturned: firstResult?.rows_returned,
+        rowsAffected: firstResult?.rows_affected,
+      })
 
-    if (props.tabId && outcomes.some(outcome => outcome.result)) {
-      editorTabs.markExecuted(props.tabId)
-    }
+      if (props.tabId && outcomes.some(outcome => outcome.result)) {
+        editorTabs.markExecuted(props.tabId)
+      }
 
-    // DDL 后表结构已变化，刷新补全快照
-    if (schemaChanged) {
-      invalidateSchemaCache()
-      refreshSchema()
-    }
+      // DDL 后表结构已变化，刷新补全快照
+      if (schemaChanged) {
+        invalidateSchemaCache()
+        refreshSchema()
+      }
 
-    // `USE db2` 已生效：把编辑器与补全的当前库切到 db2
-    if (usedDatabase) {
-      manualSelectedDatabase.value = usedDatabase
-      invalidateSchemaCache()
-      refreshSchema()
+      // `USE db2` 已生效：把编辑器与补全的当前库切到 db2
+      if (usedDatabase) {
+        manualSelectedDatabase.value = usedDatabase
+        invalidateSchemaCache()
+        refreshSchema()
+      }
     }
   } finally {
-    setLoading(false)
+    // 代次过期时不重置执行状态：避免干扰新一轮执行；卸载后写状态也无意义
+    if (!isStale()) setLoading(false)
   }
 }
 
@@ -1438,6 +1472,9 @@ async function downloadFile(content: string, filename: string, mimeType: string)
 }
 
 onUnmounted(() => {
+  // 卸载即失效（H-06）：进行中的执行循环停止执行后续语句并放弃一切状态写入
+  execUnmounted = true
+  execGeneration.value++
   if (cancelTimer) clearTimeout(cancelTimer)
   editorApi?.destroy()
   editorApi = null
@@ -1610,9 +1647,23 @@ onUnmounted(() => {
   overflow: visible;
 }
 
-/* CodeMirror 6 宿主：填满编辑区，内部配色由 useCodeMirror 主题接管 */
+/* CodeMirror 6 宿主：绝对定位填满编辑区，内部配色由 useCodeMirror 主题接管。
+   不用 height:100%——桌面端 WebKitGTK 对 flex 子项内的百分比高度解析不稳定，
+   会导致内部滚动容器拿不到有界高度，长 SQL 被裁剪且滚轮无法滚动查看。
+   父级 .editor-container 已是 position:relative，inset:0 恒等于父级内容区。 */
 .cm-host {
-  height: 100%;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+
+/* 显式声明滚动容器：Web 内核差异下不依赖 CodeMirror 默认主题；
+   overscroll-behavior 防止滚到边界后滚动事件串联到外层页面 */
+.cm-host :deep(.cm-scroller) {
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .editor-container:focus-within {

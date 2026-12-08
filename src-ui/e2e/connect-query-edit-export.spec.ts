@@ -61,6 +61,47 @@ test.describe('连接 → 查询 → 编辑保存 → 导出', () => {
     expect(changes[0]?.sql).toContain('Alicia')
   })
 
+  test('修改主键后删除该行，DELETE 仍使用原始主键', async ({ page }) => {
+    await openTableTab(page)
+
+    // 第一列是行号，第二列才是主键 id。
+    const idCell = page.locator('.table-container tbody tr').first().locator('td').nth(1)
+    await idCell.click()
+    const input = page.locator('input.edit-input')
+    await expect(input).toBeVisible()
+    await input.fill('3')
+    await input.press('Enter')
+
+    // 保持该行选中，再点击工具栏删除；不得使用修改后的 id=2 或 3 作为 WHERE。
+    await page.locator('.table-container tbody tr').first().click()
+    await page.locator('.toolbar-actions button').filter({ hasText: '删除' }).click()
+    await page.locator('.toolbar-actions button').filter({ hasText: '保存' }).click()
+
+    const preview = page.locator('.save-preview-dialog')
+    await expect(preview).toBeVisible()
+    const sql = preview.locator('textarea.result-textarea')
+    await expect(sql).toHaveValue(/DELETE[\s\S]*`id` = 1/)
+    await expect(sql).not.toHaveValue(/`id` = 3/)
+
+    const calls = await getTauriCalls(page)
+    const applyCalls = calls.filter(call => call.cmd === 'apply_table_changes')
+    expect(applyCalls).toHaveLength(0, '仅检查预览，不应在断言前写库')
+  })
+
+  test('新增行后删除，不会生成 INSERT 或 DELETE', async ({ page }) => {
+    await openTableTab(page)
+    await page.locator('.toolbar-actions button').filter({ hasText: '新增' }).click()
+
+    const newRow = page.locator('.table-container tbody tr').last()
+    await newRow.click()
+    await page.locator('.toolbar-actions button').filter({ hasText: '删除' }).click()
+
+    // 没有其他变更时保存按钮应恢复禁用，而不是提交被删除的新行。
+    await expect(page.locator('.toolbar-actions button').filter({ hasText: '保存' })).toBeDisabled()
+    const calls = await getTauriCalls(page)
+    expect(calls.filter(call => call.cmd === 'apply_table_changes')).toHaveLength(0)
+  })
+
   test('右键导出表数据', async ({ page }) => {
     await openTableTab(page)
     await exportTable(page)

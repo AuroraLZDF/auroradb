@@ -7,10 +7,10 @@ use super::validation::{escape_string, escape_string_pg};
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use sqlx::{Column, Row, ValueRef};
+use sqlx::{Column, Decode, MySql, Row, ValueRef};
 
 /// 列值类型分类。在列级别一次性计算，避免对每个单元格重复做字符串匹配和小写化。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnKind {
     BitBool,
     BitBytes,
@@ -41,13 +41,20 @@ pub fn classify_column(data_type: &str) -> ColumnKind {
         }
     } else if lower == "boolean" || lower == "bool" {
         ColumnKind::Boolean
-    } else if (lower.contains("int")
-        || lower.contains("tiny")
-        || lower.contains("small")
-        || lower.contains("medium")
-        || lower.contains("bigint"))
-        && !lower.contains("bit")
-    {
+    } else if lower.contains("json") {
+        ColumnKind::Json
+    } else if lower.contains("blob") || lower.contains("binary") {
+        // 二进制类型：BLOB/TINYBLOB/MEDIUMBLOB/LONGBLOB/BINARY/VARBINARY
+        ColumnKind::Binary
+    } else if lower.contains("text") || lower.contains("char") {
+        // 文本类型：TEXT/TINYTEXT/MEDIUMTEXT/LONGTEXT/CHAR/VARCHAR。
+        // 必须在整数判断之前：TINYTEXT/MEDIUMTEXT/TINYBLOB/MEDIUMBLOB 含
+        // tiny/medium 字样，若先按整数匹配会被误判为整数，随后按 i64 解码
+        // 失败，导致整个结果集读取报错（sqlx 返回的是 TINYTEXT 等完整类型名，
+        // 用 text/blob/char/binary 字样精确区分，不会误伤 TINYINT/VARCHAR）
+        ColumnKind::Text
+    } else if lower.contains("int") {
+        // 整数类型：TINYINT/SMALLINT/MEDIUMINT/INT/INTEGER/BIGINT 均含 int 字样
         if lower.contains("unsigned") {
             ColumnKind::UnsignedInt
         } else {
@@ -69,11 +76,8 @@ pub fn classify_column(data_type: &str) -> ColumnKind {
         ColumnKind::Time
     } else if lower.contains("year") {
         ColumnKind::Year
-    } else if lower.contains("json") {
-        ColumnKind::Json
-    } else if lower.contains("binary") || lower.contains("blob") || lower.contains("varbinary") {
-        ColumnKind::Binary
     } else {
+        // 默认字符串（enum/set/未识别类型等）
         ColumnKind::Text
     }
 }
@@ -167,10 +171,19 @@ pub fn convert_value(
             Ok(None) => Ok(CellValue::Null),
             Err(e) => Err(fail(&e)),
         },
-        // DECIMAL/NUMERIC 通过 rust_decimal 读取以保留精度
-        ColumnKind::Decimal => match row.try_get::<Option<rust_decimal::Decimal>, _>(index) {
-            Ok(Some(v)) => Ok(CellValue::String(v.to_string())),
-            Ok(None) => Ok(CellValue::Null),
+        // DECIMAL/NUMERIC 通过 rust_decimal 读取以保留精度。
+        // MySQL DECIMAL 最大 65 位精度，而 rust_decimal 只能表示约 28-29 位有效数字，
+        // 超范围值解码会失败。DECIMAL 在 MySQL 协议中以文本传输，因此优先按原始文本
+        // 读取，再在 rust_decimal 表示范围内转 Decimal 保持既有输出；超范围时原样
+        // 返回文本，保证前端可显示，而不是让整表读取失败。
+        // 注意不能直接 try_get::<String>：sqlx 的类型兼容性检查不接受 NewDecimal，
+        // 需先取原始值再调用 Decode 绕过检查。
+        ColumnKind::Decimal => match row.try_get_raw(index) {
+            Ok(raw) if raw.is_null() => Ok(CellValue::Null),
+            Ok(raw) => match <String as Decode<'_, MySql>>::decode(raw) {
+                Ok(text) => Ok(decimal_text_to_value(&text)),
+                Err(e) => Err(fail(&e)),
+            },
             Err(e) => Err(fail(&e)),
         },
         // DOUBLE 等 8 字节浮点
@@ -255,6 +268,17 @@ pub fn convert_value(
             Ok(None) => Ok(CellValue::Null),
             Err(e) => Err(fail(&e)),
         },
+    }
+}
+
+/// DECIMAL 原始文本转展示值：rust_decimal 能表示时保持既有解析输出，
+/// 超出表示范围（约 28-29 位有效数字）时原样返回文本，避免整表读取失败。
+/// 拆为纯函数以便对降级路径做单元测试。
+fn decimal_text_to_value(text: &str) -> CellValue {
+    match text.parse::<rust_decimal::Decimal>() {
+        Ok(v) => CellValue::String(v.to_string()),
+        // MySQL DECIMAL 最大 65 位精度，超出 rust_decimal 上限的高精度值按原文返回
+        Err(_) => CellValue::String(text.to_owned()),
     }
 }
 
@@ -678,7 +702,8 @@ pub fn convert_sqlite_value(
 
 /// 引用值（按驱动选择字符串转义规则）
 ///
-/// MySQL 与 PG 的字符串字面量规则不同：MySQL 用反斜杠转义，PG 标准字符串只翻倍单引号。
+/// MySQL 与 PG 的字符串字面量规则不同：MySQL 用 `''` 翻倍单引号（两种 sql_mode 下均
+/// 正确，H-11），反斜杠仍按默认模式转义；PG 标准字符串只翻倍单引号。
 /// 之前 PG 过滤条件复用了 MySQL 的转义，含反斜杠的值会多出一个反斜杠、含 `\'` 的值会直接语法错误。
 pub(super) fn quote_value(value: &serde_json::Value, driver: DriverKind) -> Result<String> {
     match value {
@@ -1062,4 +1087,150 @@ pub(super) fn parse_column_type_precision(column_type: &str) -> (Option<u32>, Op
     let length = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
     let decimals = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
     (length, decimals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 类型名字符串取自 sqlx-mysql 0.7.4 `type_info().to_string()` 的实际输出
+    //（见 sqlx-mysql protocol/text/column.rs 的 ColumnType::name），
+    // 不带 (M) 长度后缀，且 UNSIGNED 以 "TINYINT UNSIGNED" 这类后缀形式出现。
+
+    #[test]
+    fn test_classify_integer_types() {
+        for t in [
+            "TINYINT",
+            "SMALLINT",
+            "MEDIUMINT",
+            "INT",
+            "INTEGER",
+            "BIGINT",
+        ] {
+            assert_eq!(
+                classify_column(t),
+                ColumnKind::SignedInt,
+                "{t} 应分类为有符号整数"
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_unsigned_integer_types() {
+        for t in [
+            "TINYINT UNSIGNED",
+            "SMALLINT UNSIGNED",
+            "MEDIUMINT UNSIGNED",
+            "INT UNSIGNED",
+            "BIGINT UNSIGNED",
+        ] {
+            assert_eq!(
+                classify_column(t),
+                ColumnKind::UnsignedInt,
+                "{t} 应分类为无符号整数"
+            );
+        }
+    }
+
+    #[test]
+    fn test_classify_text_types() {
+        for t in ["CHAR", "VARCHAR", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"] {
+            assert_eq!(classify_column(t), ColumnKind::Text, "{t} 应分类为文本");
+        }
+    }
+
+    #[test]
+    fn test_classify_binary_types() {
+        for t in [
+            "BINARY",
+            "VARBINARY",
+            "TINYBLOB",
+            "BLOB",
+            "MEDIUMBLOB",
+            "LONGBLOB",
+        ] {
+            assert_eq!(classify_column(t), ColumnKind::Binary, "{t} 应分类为二进制");
+        }
+    }
+
+    #[test]
+    fn test_tiny_medium_not_misclassified_as_integer() {
+        // 回归断言：tiny/medium 字样不再触发整数分类（H-01）
+        assert_eq!(classify_column("TINYINT"), ColumnKind::SignedInt);
+        assert_ne!(classify_column("TINYTEXT"), ColumnKind::SignedInt);
+        assert_ne!(classify_column("TINYBLOB"), ColumnKind::SignedInt);
+        assert_ne!(classify_column("MEDIUMTEXT"), ColumnKind::SignedInt);
+        assert_ne!(classify_column("MEDIUMBLOB"), ColumnKind::SignedInt);
+        assert_eq!(classify_column("MEDIUMINT"), ColumnKind::SignedInt);
+    }
+
+    #[test]
+    fn test_classify_float_double_decimal() {
+        assert_eq!(classify_column("FLOAT"), ColumnKind::Float);
+        assert_eq!(classify_column("DOUBLE"), ColumnKind::Double);
+        assert_eq!(classify_column("DECIMAL"), ColumnKind::Decimal);
+        assert_eq!(classify_column("NUMERIC"), ColumnKind::Decimal);
+    }
+
+    #[test]
+    fn test_classify_datetime_types() {
+        assert_eq!(classify_column("DATE"), ColumnKind::Date);
+        assert_eq!(classify_column("DATETIME"), ColumnKind::DateTime);
+        assert_eq!(classify_column("TIMESTAMP"), ColumnKind::Timestamp);
+        assert_eq!(classify_column("TIME"), ColumnKind::Time);
+        assert_eq!(classify_column("YEAR"), ColumnKind::Year);
+    }
+
+    #[test]
+    fn test_classify_misc_types() {
+        assert_eq!(classify_column("JSON"), ColumnKind::Json);
+        assert_eq!(classify_column("BIT"), ColumnKind::BitBool);
+        assert_eq!(classify_column("BIT(8)"), ColumnKind::BitBytes);
+        // ENUM/SET 按字符串读取
+        assert_eq!(classify_column("ENUM"), ColumnKind::Text);
+        assert_eq!(classify_column("SET"), ColumnKind::Text);
+        // sqlx 对 TINYINT(1) 返回 BOOLEAN
+        assert_eq!(classify_column("BOOLEAN"), ColumnKind::Boolean);
+        assert_eq!(classify_column("BOOL"), ColumnKind::Boolean);
+    }
+
+    #[test]
+    fn test_decimal_text_to_value_in_range() {
+        // 表示范围内的值保持既有行为：经 Decimal 解析后输出
+        //（CellValue 未实现 PartialEq，用 match 解包断言）
+        match decimal_text_to_value("123.45") {
+            CellValue::String(s) => assert_eq!(s, "123.45"),
+            other => panic!("应为字符串值，实际为 {:?}", other),
+        }
+        match decimal_text_to_value("-0.50") {
+            CellValue::String(s) => assert_eq!(s, "-0.50"),
+            other => panic!("应为字符串值，实际为 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_decimal_text_to_value_high_precision_falls_back_to_text() {
+        // 回归断言（H-02）：尾数超出 rust_decimal 96 位存储上限（约 28-29 位有效
+        // 数字）时解析报错，此时应原样返回文本，而不是解码失败导致整表读取报错。
+        // 注：纯小数的超精度尾部会被 rust_decimal 静默舍入（与旧实现一致，不受影响）。
+        let high = "12345678901234567890123456789012345678901234567890123456789012345";
+        assert!(high.parse::<rust_decimal::Decimal>().is_err());
+        match decimal_text_to_value(high) {
+            CellValue::String(s) => assert_eq!(s, high),
+            other => panic!("应原样返回文本，实际为 {:?}", other),
+        }
+
+        // DECIMAL(65,30) 典型形态：整数部分 30 位 + 小数部分 30 位，超出可表示范围
+        let high_precision = "123456789012345678901234567890.123456789012345678901234567890";
+        assert!(high_precision.parse::<rust_decimal::Decimal>().is_err());
+        match decimal_text_to_value(high_precision) {
+            CellValue::String(s) => assert_eq!(s, high_precision),
+            other => panic!("应原样返回文本，实际为 {:?}", other),
+        }
+
+        // 边界值确认：96 位尾数上限内的整数仍可正常解析
+        assert!("79228162514264337593543950335"
+            .parse::<rust_decimal::Decimal>()
+            .is_ok());
+    }
 }

@@ -14,7 +14,7 @@
 
 use super::driver::DriverKind;
 use super::manager::ConnectionManager;
-use super::types::{SslConfig, SslMode};
+use super::types::{SafetyMode, SslConfig, SslMode};
 use super::validation::validate_identifier;
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
@@ -132,6 +132,10 @@ impl ConnectionManager {
             return Err(anyhow!("SQL 文件不存在：{}", file_path));
         }
 
+        // 外部客户端直接把脚本送进服务端执行，不经过 manager.execute 的访问模式守卫；
+        // 安全模式非 Off 时先逐条校验脚本，违规语句直接中止导入
+        validate_script_file_safety_mode(config.safety_mode, config.driver, &path).await?;
+
         if config.driver == DriverKind::Postgres {
             run_pg_script_file_with_connect_timeout(
                 &host,
@@ -165,6 +169,44 @@ impl ConnectionManager {
         self.invalidate_metadata_cache(connection_id).await;
         Ok(())
     }
+}
+
+/// 按连接的安全模式对脚本内容逐条语句校验（mode 为 Off 时直接放行，行为不变）。
+///
+/// 外部客户端（`mysql` / `psql`）与 `manager.execute` 不走同一条执行链路，
+/// 访问模式守卫不会自动生效；导入 / 还原链路必须先在这里补同样的校验，
+/// 否则只读/安全模式的连接仍能借导入执行无 WHERE 的 UPDATE/DELETE 等语句。
+/// 违规时返回带语句序号与摘要的错误，由调用方中止整个导入。
+pub fn validate_script_safety_mode(mode: SafetyMode, driver: DriverKind, sql: &str) -> Result<()> {
+    if mode == SafetyMode::Off {
+        return Ok(());
+    }
+    for (index, statement) in crate::sql::split_sql_statements(sql).into_iter().enumerate() {
+        if let Err(error) = crate::sql::safety::enforce_for(mode, &statement, driver) {
+            return Err(anyhow!(
+                "第 {} 条语句未通过安全校验：{}；语句摘要：{}",
+                index + 1,
+                error,
+                collapse_text(&statement, 120)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 读取 SQL 脚本文件并按安全模式逐条校验（mode 为 Off 时不读文件，行为不变）
+pub async fn validate_script_file_safety_mode(
+    mode: SafetyMode,
+    driver: DriverKind,
+    path: &Path,
+) -> Result<()> {
+    if mode == SafetyMode::Off {
+        return Ok(());
+    }
+    let content = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("读取 SQL 脚本失败：{}", path.display()))?;
+    validate_script_safety_mode(mode, driver, &String::from_utf8_lossy(&content))
 }
 
 /// 写入 MySQL 凭据临时文件（Unix 权限 0600），返回文件路径
@@ -1639,6 +1681,82 @@ mod tests {
         let collapsed = collapse_text(&long, 20);
         assert_eq!(collapsed.chars().count(), 20);
         assert!(collapsed.ends_with('…'));
+    }
+
+    // ---------------------------------------------------------------------
+    // 安全模式守卫：导入 / 还原脚本逐条校验
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn script_safety_mode_rejects_unconditional_update_with_statement_number() {
+        // 违规语句必须报出序号与摘要，方便用户定位脚本中的问题语句
+        let script = "SELECT 1;\nUPDATE t SET a = 1;\nSELECT 2";
+        let error = validate_script_safety_mode(SafetyMode::Safe, DriverKind::MySql, script)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("第 2 条"), "got: {error}");
+        assert!(error.contains("UPDATE t SET a = 1"), "got: {error}");
+    }
+
+    #[test]
+    fn script_safety_mode_rejects_any_write_in_read_only() {
+        let script = "SELECT 1;\nINSERT INTO t VALUES (1);";
+        assert!(
+            validate_script_safety_mode(SafetyMode::ReadOnly, DriverKind::MySql, script).is_err()
+        );
+    }
+
+    #[test]
+    fn script_safety_mode_allows_clean_script() {
+        let script = "-- 注释\nCREATE TABLE t (id INT);\nINSERT INTO t VALUES (1);\n";
+        assert!(validate_script_safety_mode(SafetyMode::Safe, DriverKind::MySql, script).is_ok());
+    }
+
+    #[test]
+    fn script_safety_mode_off_skips_validation() {
+        // Off 模式行为不变：违规语句也放行
+        assert!(validate_script_safety_mode(SafetyMode::Off, DriverKind::MySql, "DELETE FROM t").is_ok());
+    }
+
+    #[tokio::test]
+    async fn script_file_safety_mode_reads_and_validates_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "auroradb-script-safety-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 含违规语句的文件必须被拒绝
+        let dirty = dir.join("dirty.sql");
+        std::fs::write(&dirty, "SELECT 1;\nTRUNCATE TABLE t;\n").unwrap();
+        let error = validate_script_file_safety_mode(SafetyMode::Safe, DriverKind::MySql, &dirty)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("TRUNCATE"), "got: {error}");
+
+        // 干净文件通过
+        let clean = dir.join("clean.sql");
+        std::fs::write(&clean, "SELECT 1;\nUPDATE t SET a = 1 WHERE id = 1;\n").unwrap();
+        assert!(
+            validate_script_file_safety_mode(SafetyMode::Safe, DriverKind::MySql, &clean)
+                .await
+                .is_ok()
+        );
+
+        // Off 模式不读文件：路径不存在也直接放行
+        assert!(
+            validate_script_file_safety_mode(
+                SafetyMode::Off,
+                DriverKind::MySql,
+                &dir.join("missing.sql")
+            )
+            .await
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---------------------------------------------------------------------

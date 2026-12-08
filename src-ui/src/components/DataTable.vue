@@ -65,7 +65,7 @@
               <div class="column-selector-footer">
                 <span v-if="colSelectionChanged" class="pending-hint">{{ t('dataTable.columnsPendingHint') }}</span>
                 <button
-                  class="btn-primary"
+                  class="btn-primary btn-sm"
                   :disabled="!colSelectionChanged || selectedColumnNames.length === 0"
                   @click="applyColumns"
                 >{{ t('dataTable.applyColumns') }}</button>
@@ -332,7 +332,8 @@
               @click="onCellClick($event, rowIndex, cellIndex, cell)"
               @dblclick="onCellDblClick(rowIndex, cellIndex, cell)"
               @contextmenu.prevent="showContextMenu($event, rowIndex, cellIndex, cell)"
-              :title="getCellTitle(cell)"
+              @mouseenter="showCellPreview($event, rowIndex, cellIndex, cell)"
+              @mouseleave="hideCellPreview"
             >
               <template v-if="isEditing(rowIndex, cellIndex)">
                 <!-- 日期时间类型使用自定义编辑器 -->
@@ -421,9 +422,16 @@
                   @blur="finishEdit"
                   @keydown.enter="finishEdit"
                   @keydown.esc="cancelEdit"
+                  @keydown="handleEditArrowKey"
                   class="edit-input"
                   ref="textInput"
                 />
+                <!-- 「当前为 NULL」标识（H-09）：编辑原值为 NULL 的单元格时提示，开始输入后自动消失 -->
+                <span
+                  v-if="editingNullCell && editingValue === ''"
+                  class="null-edit-badge"
+                  :title="t('dataTable.editingNullHint')"
+                >{{ t('dataTable.editingNull') }}</span>
               </template>
               <template v-else>
                 <span class="cell-text" :class="getCellClass(cell)">
@@ -446,6 +454,23 @@
         </tbody>
       </table>
     </div>
+
+    <!-- 单元格长文本 hover 预览：替代原生 title，JSON 格式化 + 可滚动 -->
+    <Teleport to="body">
+      <div
+        v-if="cellPreview.show"
+        class="cell-preview-panel"
+        :style="{ left: `${cellPreview.x}px`, top: `${cellPreview.y}px` }"
+        @mouseenter="cancelCellPreviewHide"
+        @mouseleave="hideCellPreview"
+      >
+        <pre class="cell-preview-content">{{ cellPreview.formatted }}</pre>
+        <div class="cell-preview-footer">
+          <span v-if="cellPreview.truncated">{{ t('dataTable.cellPreviewTruncated') }}</span>
+          <span>{{ t('dataTable.cellPreviewHint') }}</span>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- 结果集图表视图：与表格共享同一份 rows（V3-1.1） -->
     <ResultChart
@@ -595,7 +620,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, reactive, watch, nextTick, onMounted, onUnmounted, toRaw } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import {
   useDataBrowserStore,
@@ -613,7 +638,14 @@ import {
   formatDateTimeForInput,
   formatDateTimeFromInput,
 } from '@/composables/useDateTimePicker'
-import { collectTableChanges, formatSqlValue, isBinaryType, isSameValue } from '@/utils/tableChanges'
+import {
+  collectTableChanges,
+  formatSqlValue,
+  isBinaryType,
+  isSameValue,
+  resolveEditedValue,
+  summarizeApplyResult
+} from '@/utils/tableChanges'
 import { quoteIdentifier, quoteQualifiedIdentifier } from '@/utils/sql'
 import { capabilitiesOf, normalizeDriver, type DriverKind } from '@/utils/driver'
 import { t } from '@/i18n'
@@ -649,17 +681,50 @@ interface TableTab {
 }
 
 interface ModifiedCell {
-  rowIndex: number
+  /** 当前结果集内的稳定行 ID，不是会随排序/删除变化的数组下标 */
+  rowIndex: string
   colIndex: number
   oldValue: unknown
   newValue: unknown
-  oldRowData: unknown[] // 存储原始行数据用于构建 WHERE 子句
+  oldRowData: unknown[] // 每行首次修改前的原始快照，用于构建 WHERE 子句
 }
 
 interface NewRow {
+  rowId: string
   data: unknown[]
   isNew: true
 }
+
+interface DeletedRow {
+  rowId: string
+  rowData: unknown[]
+}
+
+/** 行 ID -> 当前数组下标。结果集整表替换时必须同时清空，避免跨代次复用。 */
+const rowIds = ref<string[]>([])
+let rowIdSeq = 0
+let resultGeneration = 0
+
+/** 非活动表的编辑会话按 Tab 隔离保存，避免切换/断连时误用当前表草稿。 */
+interface TableSessionSnapshot {
+  rowIds: string[]
+  modifiedCells: ModifiedCell[]
+  newRows: NewRow[]
+  deletedRows: DeletedRow[]
+  selectedRows: string[]
+  tableData: unknown
+  tableDataContext: unknown
+  columns: unknown[]
+  searchText: string
+  activeSearch: string
+  sortColumn: string
+  sortDirection: 'Asc' | 'Desc'
+  activeFilters: Array<{ column: string; operator: string; value: string }>
+  activeFilterLogic: 'AND' | 'OR'
+  page: number
+  cursorMode: boolean
+}
+const tableSessions = new Map<string, TableSessionSnapshot>()
 
 const browserStore = useDataBrowserStore()
 const connectionStore = useConnectionStore()
@@ -676,6 +741,88 @@ const openTables = ref<TableTab[]>([])
 const currentTab = ref<TableTab | null>(null)
 const currentTableData = computed(() => browserStore.tableData)
 const loading = computed(() => browserStore.loading)
+
+/** 清空当前结果集的全部草稿与选择；调用前必须已获得用户“放弃修改”确认 */
+function resetRowSession() {
+  resultGeneration++
+  rowIds.value = []
+  modifiedCells.value.clear()
+  newRows.value = []
+  deletedRows.value = []
+  selectedRows.value.clear()
+  clearEditingState()
+  if (currentTab.value) currentTab.value.modified = false
+}
+
+/** 结果集替换后建立新的行身份映射 */
+function rebuildRowIds() {
+  const rows = currentTableData.value?.rows ?? []
+  rowIds.value = rows.map(() => `g${resultGeneration}-r${++rowIdSeq}`)
+  selectedRows.value.clear()
+  modifiedCells.value.clear()
+  newRows.value = []
+  deletedRows.value = []
+  selectedRows.value.clear()
+  clearEditingState()
+  if (currentTab.value) currentTab.value.modified = false
+}
+
+function discardEditSession() {
+  resetRowSession()
+  if (currentTab.value) tableSessions.delete(currentTab.value.id)
+}
+
+/** 切走前保存该 Tab 的草稿与结果集；Pinia 中的对象保持响应式，不做深拷贝。 */
+function snapshotCurrentSession(tab: TableTab | null = currentTab.value) {
+  if (!tab) return
+  tableSessions.set(tab.id, {
+    rowIds: [...rowIds.value],
+    modifiedCells: Array.from(modifiedCells.value.values()).map(edit => ({ ...edit })),
+    newRows: newRows.value.map(row => ({ ...row, data: [...row.data] })),
+    deletedRows: deletedRows.value.map(row => ({ ...row, rowData: [...row.rowData] })),
+    selectedRows: Array.from(selectedRows.value),
+    tableData: browserStore.tableData,
+    tableDataContext: browserStore.tableDataContext,
+    columns: tableColumns.value[tab.id] ?? [],
+    searchText: searchText.value,
+    activeSearch: activeSearch.value,
+    sortColumn: sortColumn.value,
+    sortDirection: sortDirection.value,
+    activeFilters: activeFilters.value.map(filter => ({ ...filter })),
+    activeFilterLogic: activeFilterLogic.value,
+    page: browserStore.page,
+    cursorMode: cursorMode.value,
+  })
+}
+
+function restoreSession(tab: TableTab): boolean {
+  const snapshot = tableSessions.get(tab.id)
+  if (!snapshot) return false
+  // 使旧表尚未返回的加载请求失效，防止响应写入另一个 Tab 的共享 store。
+  browserStore.invalidateTableLoads()
+  resultGeneration++
+  rowIds.value = [...snapshot.rowIds]
+  modifiedCells.value = new Map(
+    snapshot.modifiedCells.map(edit => [`${tab.id}.${edit.rowIndex}.${edit.colIndex}`, { ...edit }])
+  )
+  newRows.value = snapshot.newRows.map(row => ({ ...row, data: [...row.data] }))
+  deletedRows.value = snapshot.deletedRows.map(row => ({ ...row, rowData: [...row.rowData] }))
+  selectedRows.value = new Set(snapshot.selectedRows)
+  browserStore.tableData = snapshot.tableData as typeof browserStore.tableData
+  browserStore.tableDataContext = snapshot.tableDataContext as typeof browserStore.tableDataContext
+  tableColumns.value[tab.id] = snapshot.columns as TableColumnMeta[]
+  searchText.value = snapshot.searchText
+  activeSearch.value = snapshot.activeSearch
+  sortColumn.value = snapshot.sortColumn
+  sortDirection.value = snapshot.sortDirection
+  activeFilters.value = snapshot.activeFilters.map(filter => ({ ...filter })) as typeof activeFilters.value
+  activeFilterLogic.value = snapshot.activeFilterLogic
+  browserStore.setPage(snapshot.page)
+  cursorMode.value = snapshot.cursorMode
+  loadError.value = ''
+  clearEditingState()
+  return true
+}
 
 /** 「取消查询」延迟显示阈值：加载持续超过该时长才允许取消 */
 const CANCEL_VISIBLE_DELAY = 500
@@ -701,6 +848,7 @@ const showCancelLoad = computed(() => loading.value && slowLoading.value)
 
 onUnmounted(() => {
   if (slowLoadingTimer) clearTimeout(slowLoadingTimer)
+  restoreScrollerScrollbar()
 })
 const loadError = ref('')
 
@@ -783,6 +931,8 @@ const tableWidth = computed(
 const editingCell = ref<{ row: number; col: number } | null>(null)
 const editingValue = ref('')
 const editingColumnType = ref('') // 当前编辑列的数据类型
+// 进入编辑时单元格是否为 NULL：用于「当前为 NULL」标识与空输入的语义判定
+const editingNullCell = ref(false)
 
 // 自定义日期时间选择器（状态与交互逻辑见 useDateTimePicker）
 const {
@@ -810,14 +960,10 @@ const {
 
 const modifiedCells = ref<Map<string, ModifiedCell>>(new Map())
 const newRows = ref<NewRow[]>([])
-interface DeletedRow {
-  index: number
-  rowData: unknown[]
-}
 const deletedRows = ref<DeletedRow[]>([])
 
-// 行选择
-const selectedRows = ref<Set<number>>(new Set())
+// 行选择：存储内部稳定行 ID，而不是数组下标
+const selectedRows = ref<Set<string>>(new Set())
 
 // 搜索
 const searchText = ref('')
@@ -852,6 +998,14 @@ const cellViewer = ref({
   columnType: ''
 })
 
+// 查看器关闭后恢复预览期间被隐藏的表格滚动条
+watch(
+  () => cellViewer.value.show,
+  (show) => {
+    if (!show) restoreScrollerScrollbar()
+  }
+)
+
 // 关闭确认
 const showCloseConfirm = ref(false)
 const tabToClose = ref<TableTab | null>(null)
@@ -874,6 +1028,8 @@ const previewDialog = ref({
 })
 // 从「保存并关闭」进入预览时为 true，保存成功后继续关闭标签页
 const pendingCloseAfterSave = ref(false)
+// 外部批量关闭（断连/删库/还原）的等待队列；用户取消时 resolve(false)
+const closeDecisionResolvers = new Map<string, (allowed: boolean) => void>()
 
 // 事务状态
 const transactionActive = ref(false)
@@ -1053,8 +1209,9 @@ function resetColumnSelection() {
   }
 }
 
-/** 应用列选择：回到第一页重新查询 */
+/** 应用列选择：回到第一页重新查询；有草稿时先要求保存/放弃 */
 function applyColumns() {
+  if (!ensureCanNavigate()) return
   showColumnSelector.value = false
   browserStore.setPage(1)
   cursorMode.value = false
@@ -1064,6 +1221,7 @@ function applyColumns() {
 // 导入 / 导出格式选项已移入 ImportDialog / ExportDialog 组件
 
 function onPageSizeChange(value: string) {
+  if (!ensureCanNavigate()) return
   browserStore.setPageSize(Number(value))
   reload()
 }
@@ -1125,6 +1283,7 @@ const {
   setPage: (p: number) => browserStore.setPage(p),
   loadData,
   hasUnsavedChanges: () => hasUnsavedChanges.value,
+  discardChanges: discardEditSession,
   showToast,
 })
 
@@ -1143,14 +1302,26 @@ const readOnlyBadgeLabel = computed(() => t('dataTable.readOnlyConnection'))
 const editBlockReason = computed(() => {
   if (isReadOnlyConnection.value) return readOnlyHint.value
   if (!hasPrimaryKey.value) return t('dataTable.noPrimaryKeyEditReason')
+  if (!isCurrentDataWritable.value) return t('dataTable.loadFailed', { error: '' })
   return ''
+})
+
+/** 只有当前 Tab、当前连接/库/表且加载成功的数据才允许写操作 */
+const isCurrentDataWritable = computed(() => {
+  const tab = currentTab.value
+  const context = browserStore.tableDataContext
+  if (!tab || !currentTableData.value || browserStore.loading) return false
+  return !!context &&
+    context.connectionId === tab.connectionId &&
+    context.database === tab.database &&
+    context.table === tab.tableName
 })
 
 const canEdit = computed(() => editBlockReason.value === '')
 
 const isAllSelected = computed(() => {
-  if (!currentTableData.value?.rows.length) return false
-  return selectedRows.value.size === currentTableData.value.rows.length
+  const count = currentTableData.value?.rows.length ?? 0
+  return count > 0 && selectedRows.value.size === count
 })
 
 // 过滤后的行（搜索已下沉到后端，这里不再做客户端过滤，
@@ -1311,40 +1482,41 @@ async function switchTab(tab: TableTab) {
   await activateTab(tab)
 }
 
-// 真正切换到目标表并加载数据
-async function activateTab(tab: TableTab) {
+// 真正切换到目标表并加载数据。所有调用方必须先通过 switchTab/关闭确认处理旧草稿。
+async function activateTab(tab: TableTab, sessionAlreadyRestored = false) {
   const previousTab = currentTab.value
+  if (previousTab && previousTab.id !== tab.id && hasUnsavedChanges.value) {
+    // 防御性兜底：不允许绕过确认直接清空其他表的编辑会话。
+    pendingSwitchTab.value = tab
+    tabToClose.value = null
+    showCloseConfirm.value = true
+    return
+  }
+  // 先保存旧 Tab 会话，再切换 currentTab，避免快照错误写到新 Tab。
+  if (previousTab && previousTab.id !== tab.id) snapshotCurrentSession(previousTab)
   currentTab.value = tab
   browserStore.currentDatabase = tab.database
   browserStore.currentTable = tab.tableName
-
-  // 切换到对应连接
   connectionStore.switchConnection(tab.connectionId)
 
-  // 切换表即丢弃上一张表的未保存状态，同步复位脏标记，避免切回后显示「假脏」
-  if (previousTab && previousTab.id !== tab.id) {
-    previousTab.modified = false
+  // requestCloseById 可能已恢复目标会话，此时不要重复恢复。
+  const restored = sessionAlreadyRestored ||
+    (previousTab?.id !== tab.id ? restoreSession(tab) : false)
+  if (!restored) {
+    resetRowSession()
+    searchText.value = ''
+    activeSearch.value = ''
+    flushSearch()
+    resetFilters()
+    sortColumn.value = ''
+    sortDirection.value = 'Asc'
+    showColumnSelector.value = false
+    cursorMode.value = false
+    browserStore.setPage(1)
   }
 
-  // 清除修改状态
-  modifiedCells.value.clear()
-  newRows.value = []
-  deletedRows.value = []
-  selectedRows.value.clear()
-  searchText.value = ''
-  activeSearch.value = ''
-  flushSearch()
-  resetFilters()
-  
-  // 重置排序状态，避免使用之前表的排序列
-  sortColumn.value = ''
-  sortDirection.value = 'Asc'
-  showColumnSelector.value = false
-  cursorMode.value = false
-  // 切换表从第一页开始，避免沿用上一张表的页码（游标模式依赖首页语义）
-  browserStore.setPage(1)
-
-  // 先取列元数据（宽表按需加载的前提），再查询数据
+  // 先取列元数据（宽表按需加载的前提），再查询数据；恢复的会话无需重新查询。
+  if (restored) return
   await ensureTableColumns(tab)
   // 等待期间可能已切换到别的表，过期的激活不再发请求
   if (currentTab.value?.id !== tab.id) return
@@ -1369,12 +1541,53 @@ function closeTab(tab: TableTab): boolean {
   return true
 }
 
+/** 外部批量关闭：等待用户确认/保存完成；取消返回 false */
+async function requestCloseById(tabId: string): Promise<boolean> {
+  const tab = openTables.value.find(t => t.id === tabId)
+  if (!tab) return true
+
+  // 只有当前活动表持有可保存的编辑会话；其他表的 modified 状态不可直接用于保存。
+  if (currentTab.value?.id !== tab.id) {
+    if (tab.modified) {
+      // 恢复该 Tab 自己的会话后再保存，绝不复用当前表的行数据。
+      if (currentTab.value) snapshotCurrentSession(currentTab.value)
+      currentTab.value = tab
+      connectionStore.switchConnection(tab.connectionId)
+      const restored = restoreSession(tab)
+      await activateTab(tab, restored)
+      if (currentTab.value?.id !== tab.id) return false
+    } else {
+      doCloseTab(tab)
+      return true
+    }
+  }
+
+  if (!tab.modified && !hasUnsavedChanges.value) {
+    doCloseTab(tab)
+    return true
+  }
+  return new Promise(resolve => {
+    closeDecisionResolvers.set(tabId, resolve)
+    closeTab(tab)
+  })
+}
+
+function resolveCloseDecision(tabId: string, allowed: boolean) {
+  const resolve = closeDecisionResolvers.get(tabId)
+  if (!resolve) return
+  closeDecisionResolvers.delete(tabId)
+  resolve(allowed)
+}
+
 async function confirmClose(save: boolean) {
   const switching = pendingSwitchTab.value
+  if (!save && switching && currentTab.value) tableSessions.delete(currentTab.value.id)
 
   if (save && hasUnsavedChanges.value) {
     // 有真实变更时走保存预览，保存成功后由 confirmSave 继续关闭标签页 / 切换目标表
     if (collectChanges().length > 0) {
+      // tabToClose/pendingSwitchTab 已记录本次意图；保存成功后由 confirmSave 继续。
+      pendingCloseAfterSave.value = !switching
       saveChanges()
       return
     }
@@ -1384,11 +1597,14 @@ async function confirmClose(save: boolean) {
   if (switching) {
     pendingSwitchTab.value = null
     showCloseConfirm.value = false
+    if (!save) resetRowSession()
     await activateTab(switching)
     return
   }
 
+  const closingTab = tabToClose.value
   closeAfterSave()
+  if (closingTab) resolveCloseDecision(closingTab.id, true)
 }
 
 // 完成「保存并关闭」：关闭最初请求关闭的标签页
@@ -1401,14 +1617,17 @@ function closeAfterSave() {
 }
 
 function cancelClose() {
+  const closingTab = tabToClose.value
   showCloseConfirm.value = false
   tabToClose.value = null
   pendingSwitchTab.value = null
+  if (closingTab) resolveCloseDecision(closingTab.id, false)
 }
 
 function doCloseTab(tab: TableTab) {
   const index = openTables.value.findIndex(t => t.id === tab.id)
   if (index === -1) return
+  tableSessions.delete(tab.id)
   openTables.value.splice(index, 1)
 
   // 清理该表遗留的编辑记录，避免重新打开同一张表时脏状态复活
@@ -1417,12 +1636,12 @@ function doCloseTab(tab: TableTab) {
   })
 
   if (currentTab.value?.id === tab.id) {
-    currentTab.value = openTables.value[0] || null
-    if (currentTab.value) {
-      switchTab(currentTab.value)
-    } else {
-      browserStore.tableData = null
-    }
+    // 不直接把另一张表设为 current：它的独立会话尚未恢复，直接 activate 会清空草稿。
+    currentTab.value = null
+    browserStore.invalidateTableLoads()
+    browserStore.tableData = null
+    browserStore.tableDataContext = null
+    resetRowSession()
   }
 
   emit('table-closed', {
@@ -1466,12 +1685,12 @@ function closeTableById(tabId: string): boolean {
 
 // 加载数据
 async function loadData() {
-  const conn = connectionStore.currentConnection
-  if (!conn || !browserStore.currentDatabase || !browserStore.currentTable) return
+  const tab = currentTab.value
+  if (!tab) return
 
   loadError.value = ''
   try {
-    const result = await browserStore.loadTableData(conn.id, browserStore.currentDatabase, browserStore.currentTable, {
+    const result = await browserStore.loadTableData(tab.connectionId, tab.database, tab.tableName, {
       page: page.value,
       pageSize: pageSize.value,
       sortColumn: sortColumn.value || undefined,
@@ -1482,7 +1701,11 @@ async function loadData() {
       columns: selectedColumnNames.value.length > 0 ? selectedColumnNames.value : undefined,
     })
     // 首页返回游标说明后续翻页可走 keyset，切换为「加载更多」模式
-    if (result) cursorMode.value = result.next_cursor != null
+    if (result) {
+      cursorMode.value = result.next_cursor != null
+      resultGeneration++
+      rebuildRowIds()
+    }
   } catch (e) {
     const message = String(e)
     loadError.value = message
@@ -1493,12 +1716,12 @@ async function loadData() {
 
 // 触底加载更多（游标续页），追加到当前结果末尾
 async function loadMore() {
-  const conn = connectionStore.currentConnection
   const tab = currentTab.value
-  if (!conn || !tab || !canLoadMore.value) return
+  if (!tab || !canLoadMore.value) return
 
   try {
-    await browserStore.loadMoreTableData(conn.id, tab.database, tab.tableName, {
+    const previousCount = rowIds.value.length
+    const data = await browserStore.loadMoreTableData(tab.connectionId, tab.database, tab.tableName, {
       pageSize: pageSize.value,
       sortColumn: sortColumn.value || undefined,
       sortDirection: sortDirection.value?.toLowerCase() as 'asc' | 'desc' | undefined,
@@ -1507,6 +1730,10 @@ async function loadMore() {
       filterLogic: activeFilterLogic.value === 'OR' ? 'or' : 'and',
       columns: selectedColumnNames.value.length > 0 ? selectedColumnNames.value : undefined,
     })
+    if (data) {
+      const addedCount = (currentTableData.value?.rows.length ?? 0) - previousCount
+      for (let i = 0; i < addedCount; i++) rowIds.value.push(`g${resultGeneration}-r${++rowIdSeq}`)
+    }
   } catch (e) {
     showToast(t('dataTable.loadMoreFailed', { error: String(e) }), 'error')
   }
@@ -1520,6 +1747,7 @@ async function refreshData() {
       confirmText: t('common.confirm'),
     })
     if (!confirmed) return
+    discardEditSession()
   }
   await loadData()
 }
@@ -1549,6 +1777,7 @@ watch(debouncedSearchText, async (value) => {
       searchText.value = activeSearch.value
       return
     }
+    discardEditSession()
   }
 
   activeSearch.value = keyword
@@ -1560,6 +1789,7 @@ watch(debouncedSearchText, async (value) => {
 // 首次点击用降序是因为表格默认按主键升序展示，升序结果与默认视图一致，看起来像「点了没反应」；
 // 同时回到第一页并滚回顶部，避免停在第 N 页看排序结果误判为失效。
 async function sort(column: string) {
+  if (!ensureCanNavigate()) return
   if (sortColumn.value === column) {
     sortDirection.value = sortDirection.value === 'Asc' ? 'Desc' : 'Asc'
   } else {
@@ -1574,6 +1804,7 @@ async function sort(column: string) {
 // 清除排序：恢复默认（主键）顺序
 async function clearSort() {
   if (!sortColumn.value) return
+  if (!ensureCanNavigate()) return
   sortColumn.value = ''
   sortDirection.value = 'Asc'
   browserStore.setPage(1)
@@ -1605,71 +1836,79 @@ function restoreSavedScroll(key: string) {
 /** 表格容器可见性观察器：v-show 重新显示时恢复浏览位置（见 onMounted） */
 let tableViewObserver: IntersectionObserver | null = null
 
-// 分页
+// 分页/排序会替换结果集。存在草稿时必须先保存或明确放弃，避免行身份漂移。
+function ensureCanNavigate(): boolean {
+  if (!hasUnsavedChanges.value) return true
+  showToast(t('dataTable.discardBeforeNavigate'), 'error')
+  return false
+}
+
 function firstPage() {
+  if (!ensureCanNavigate()) return
   browserStore.setPage(1)
   loadData()
 }
 
 function prevPage() {
-  if (page.value > 1) {
+  if (page.value > 1 && ensureCanNavigate()) {
     browserStore.setPage(page.value - 1)
     loadData()
   }
 }
 
 function nextPage() {
-  if (page.value < totalPages.value) {
+  if (page.value < totalPages.value && ensureCanNavigate()) {
     browserStore.setPage(page.value + 1)
     loadData()
   }
 }
 
 function lastPage() {
+  if (!ensureCanNavigate()) return
   browserStore.setPage(totalPages.value)
   loadData()
 }
 
 function reload() {
+  if (!ensureCanNavigate()) return
   browserStore.setPage(1)
   loadData()
 }
 
-// 行选择
+// 行选择（rowIndex 是当前渲染下标，rowId 是结果集内稳定身份）
 function selectRow(rowIndex: number, event: MouseEvent) {
+  const rowId = rowIds.value[rowIndex]
+  if (!rowId) return
   if (event.shiftKey) {
-    // Shift 多选
-    const lastSelected = Array.from(selectedRows.value).pop() || 0
-    const start = Math.min(lastSelected, rowIndex)
-    const end = Math.max(lastSelected, rowIndex)
+    // Shift 多选：以当前行 ID 对应的下标范围为准
+    const selectedIds = Array.from(selectedRows.value)
+    const lastSelectedId = selectedIds[selectedIds.length - 1]
+    const lastIndex = lastSelectedId ? rowIds.value.indexOf(lastSelectedId) : rowIndex
+    const start = Math.min(lastIndex < 0 ? rowIndex : lastIndex, rowIndex)
+    const end = Math.max(lastIndex < 0 ? rowIndex : lastIndex, rowIndex)
     for (let i = start; i <= end; i++) {
-      selectedRows.value.add(i)
+      const id = rowIds.value[i]
+      if (id) selectedRows.value.add(id)
     }
   } else if (event.ctrlKey || event.metaKey) {
-    // Ctrl 切换选择
-    if (selectedRows.value.has(rowIndex)) {
-      selectedRows.value.delete(rowIndex)
-    } else {
-      selectedRows.value.add(rowIndex)
-    }
+    if (selectedRows.value.has(rowId)) selectedRows.value.delete(rowId)
+    else selectedRows.value.add(rowId)
   } else {
-    // 单选
     selectedRows.value.clear()
-    selectedRows.value.add(rowIndex)
+    selectedRows.value.add(rowId)
   }
 }
 
 function isRowSelected(rowIndex: number): boolean {
-  return selectedRows.value.has(rowIndex)
+  const rowId = rowIds.value[rowIndex]
+  return !!rowId && selectedRows.value.has(rowId)
 }
 
 function toggleSelectAll() {
   if (isAllSelected.value) {
     selectedRows.value.clear()
   } else {
-    currentTableData.value?.rows.forEach((_, index) => {
-      selectedRows.value.add(index)
-    })
+    rowIds.value.forEach(id => selectedRows.value.add(id))
   }
 }
 
@@ -1734,41 +1973,69 @@ function addRow() {
   const emptyRow = currentTableData.value?.columns.map(col => {
     return getDefaultValue(col.data_type, col.is_nullable)
   }) || []
-  newRows.value.push({ data: emptyRow, isNew: true })
+  const rowId = `new-${++rowIdSeq}`
+  newRows.value.push({ rowId, data: emptyRow, isNew: true })
   if (currentTableData.value) {
     currentTableData.value.rows.push(emptyRow)
+    rowIds.value.push(rowId)
   }
+  selectedRows.value.clear()
+  selectedRows.value.add(rowId)
   if (currentTab.value) {
     currentTab.value.modified = true
   }
 }
 
 function isNewRow(rowIndex: number): boolean {
-  const dataRowsCount = currentTableData.value?.rows.length || 0
-  return rowIndex >= dataRowsCount - newRows.value.length
+  const rowId = rowIds.value[rowIndex]
+  return !!rowId && newRows.value.some(row => row.rowId === rowId)
 }
 
-// 删除行
+// 删除行：按稳定 rowId 定位当前下标；新行只撤销 INSERT，不生成 DELETE/UPDATE。
 function deleteSelectedRows() {
   if (!canEdit.value) {
     showToast(editBlockReason.value, 'error')
     return
   }
-  const indices = Array.from(selectedRows.value).sort((a, b) => b - a)
+  const tableData = currentTableData.value
+  if (!tableData) return
+
+  const idsToDelete = new Set(selectedRows.value)
+  const indices = rowIds.value
+    .map((rowId, index) => idsToDelete.has(rowId) ? index : -1)
+    .filter(index => index >= 0)
+    .sort((a, b) => b - a)
+
+  let removedExisting = 0
   indices.forEach(index => {
-    // 保存原始行数据到 deletedRows
-    if (currentTableData.value) {
-      const rowData = currentTableData.value.rows[index]
-      if (rowData) {
-        deletedRows.value.push({ index, rowData: [...rowData] })
-      }
-      // 从显示中移除
-      currentTableData.value.rows.splice(index, 1)
+    const rowId = rowIds.value[index]
+    const rowData = tableData.rows[index]
+    if (!rowId || !rowData) return
+
+    const newRowIndex = newRows.value.findIndex(row => row.rowId === rowId)
+    if (newRowIndex >= 0) {
+      newRows.value.splice(newRowIndex, 1)
+    } else {
+      // 已编辑行必须使用首次修改前的原始主键，避免 DELETE 按新值误删另一行。
+      const originalSnapshot = Array.from(modifiedCells.value.values())
+        .find(edit => edit.rowIndex === rowId)?.oldRowData
+      deletedRows.value.push({ rowId, rowData: [...(originalSnapshot ?? rowData)] })
+      removedExisting++
     }
+
+    // 删除该行全部未保存编辑，避免残留记录在后续保存时生成 UPDATE。
+    for (const [key, edit] of modifiedCells.value) {
+      if (edit.rowIndex === rowId) modifiedCells.value.delete(key)
+    }
+
+    tableData.rows.splice(index, 1)
+    rowIds.value.splice(index, 1)
+    selectedRows.value.delete(rowId)
   })
-  selectedRows.value.clear()
+
   if (currentTab.value) {
-    currentTab.value.modified = true
+    currentTab.value.modified = modifiedCells.value.size > 0 ||
+      newRows.value.length > 0 || deletedRows.value.length > 0 || removedExisting > 0
   }
 }
 
@@ -1779,6 +2046,8 @@ function startEdit(rowIndex: number, colIndex: number, value: unknown) {
     return
   }
   editingCell.value = { row: rowIndex, col: colIndex }
+  // 记录原值是否为 NULL：空输入框保持 NULL，输入内容才转为文本编辑（H-09）
+  editingNullCell.value = value === null || value === undefined
 
   // 获取列的数据类型
   const col = currentTableData.value?.columns[colIndex]
@@ -1814,6 +2083,7 @@ function startEdit(rowIndex: number, colIndex: number, value: unknown) {
 function clearEditingState() {
   editingCell.value = null
   editingColumnType.value = ''
+  editingNullCell.value = false
   showDateTimePicker.value = false
 }
 
@@ -1827,11 +2097,15 @@ function commitCellValue(rowIndex: number, colIndex: number, newValue: unknown) 
   const tableData = currentTableData.value
   if (!tab || !tableData || !tableData.rows[rowIndex]) return
 
-  const cellKey = `${tab.id}.${rowIndex}.${colIndex}`
+  const rowId = rowIds.value[rowIndex]
+  if (!rowId) return
+  const cellKey = `${tab.id}.${rowId}.${colIndex}`
   const existing = modifiedCells.value.get(cellKey)
+  const isNew = newRows.value.some(row => row.rowId === rowId)
+  // 新行没有“数据库原值”，比较基准是新增时的初始数据；持久化行使用首次编辑前的值。
   const oldValue = existing ? existing.oldValue : tableData.rows[rowIndex]![colIndex]
 
-  if (isSameValue(oldValue, newValue)) {
+  if (!isNew && isSameValue(oldValue, newValue)) {
     if (existing) {
       modifiedCells.value.delete(cellKey)
       tableData.rows[rowIndex]![colIndex] = oldValue
@@ -1842,20 +2116,30 @@ function commitCellValue(rowIndex: number, colIndex: number, newValue: unknown) 
     return
   }
 
-  // 首次改动时深拷贝整行快照（必须在写回新值之前），否则修改主键列时 WHERE 会用新值定位；
-  // 已有记录时沿用最初的快照，避免二次修改把主键的当前值当成原始值
-  const oldRowData = existing?.oldRowData
-    ? existing.oldRowData
-    : JSON.parse(JSON.stringify(tableData.rows[rowIndex]))
+  // 每个原始行只捕获一次快照；同一行多个单元格共用，避免后编辑列把前一列新值带进 WHERE。
+  let oldRowData = existing?.oldRowData
+  if (!oldRowData) {
+    const rowEdit = Array.from(modifiedCells.value.values()).find(edit => edit.rowIndex === rowId)
+    oldRowData = rowEdit?.oldRowData
+  }
+  if (!oldRowData) {
+    oldRowData = JSON.parse(JSON.stringify(toRaw(tableData.rows[rowIndex]))) as unknown[]
+  }
 
   tableData.rows[rowIndex]![colIndex] = newValue
   modifiedCells.value.set(cellKey, {
-    rowIndex,
+    rowIndex: rowId,
     colIndex,
     oldValue,
     newValue,
     oldRowData
   })
+  if (isNew) {
+    const newRow = newRows.value.find(row => row.rowId === rowId)
+    if (newRow) newRow.data[colIndex] = newValue
+    // 新行只生成 INSERT，不生成 UPDATE；编辑记录仅用于界面标记。
+    modifiedCells.value.delete(cellKey)
+  }
   tab.modified = true
 }
 
@@ -1863,9 +2147,11 @@ function finishEdit() {
   if (!editingCell.value || !currentTab.value) return
 
   const { row, col } = editingCell.value
-  let newValue = editingValue.value === '' ? null : editingValue.value
+  // 空输入不再一律转 NULL（H-09）：文本列保存空字符串，NULL 只来自原值或右键菜单「设为 NULL」
+  const original = currentTableData.value?.rows[row]?.[col]
+  let newValue = resolveEditedValue(original, editingValue.value, editingColumnType.value)
 
-  // 处理日期时间类型格式转换
+  // 处理日期时间类型格式转换（空值不参与转换）
   if (newValue && isDateTimeType(editingColumnType.value)) {
     newValue = formatDateTimeFromInput(newValue as string, editingColumnType.value)
   }
@@ -1878,14 +2164,28 @@ function cancelEdit() {
   clearEditingState()
 }
 
+// 编辑框内方向键到达文本边界后，阻止默认行为继续链式滚动外层表格容器，
+// 避免整个数据窗口被横向滚到最右
+function handleEditArrowKey(e: KeyboardEvent) {
+  const input = e.target as HTMLInputElement
+  const caretAtEnd = input.selectionStart === input.value.length && input.selectionEnd === input.value.length
+  const caretAtStart = input.selectionStart === 0 && input.selectionEnd === 0
+  if (e.key === 'ArrowRight' && caretAtEnd) {
+    e.preventDefault()
+  } else if (e.key === 'ArrowLeft' && caretAtStart) {
+    e.preventDefault()
+  }
+}
+
 function isEditing(row: number, col: number): boolean {
   return editingCell.value?.row === row && editingCell.value?.col === col
 }
 
 function isModified(row: number, col: number): boolean {
   if (!currentTab.value) return false
-  const cellKey = `${currentTab.value.id}.${row}.${col}`
-  return modifiedCells.value.has(cellKey)
+  const rowId = rowIds.value[row]
+  if (!rowId) return false
+  return modifiedCells.value.has(`${currentTab.value.id}.${rowId}.${col}`)
 }
 
 // 右键菜单
@@ -2054,16 +2354,14 @@ function copyAllRows() {
   showToast(t('dataTable.copiedToClipboard'))
 }
 
-/** 复制所有选中行（TSV），按选中顺序排序 */
+/** 复制所有选中行（TSV），按当前表格顺序输出 */
 function copySelectedRows() {
-  const selectedIndices = Array.from(selectedRows.value).sort((a, b) => a - b)
   const rows = filteredRows.value
-  if (!rows || selectedIndices.length === 0) return
-  const lines = selectedIndices.map(idx => {
-    const row = rows[idx]
-    if (!row) return ''
-    return row.map((cell: unknown) => cell === null ? 'NULL' : String(cell).replace(/\t|\n/g, ' ')).join('\t')
-  })
+  if (!rows || selectedRows.value.size === 0) return
+  const lines = rows
+    .map((row, index) => ({ row, rowId: rowIds.value[index] }))
+    .filter(item => item.rowId && selectedRows.value.has(item.rowId))
+    .map(item => item.row.map((cell: unknown) => cell === null ? 'NULL' : String(cell).replace(/\t|\n/g, ' ')).join('\t'))
   navigator.clipboard.writeText(lines.join('\n'))
   hideContextMenu()
   showToast(t('dataTable.copiedToClipboard'))
@@ -2125,6 +2423,9 @@ function openCellViewer(rowIndex: number, colIndex: number, cell: unknown) {
     columnType: column?.data_type ?? ''
   }
   hideContextMenu()
+  // 立即收起 hover 预览，但不在此时恢复表格滚动条：
+  // 查看器弹窗淡入期间滚动条会先闪现，改为查看器关闭时再恢复
+  dismissCellPreviewImmediate()
 }
 
 // 查看器优先的单元格延迟进入编辑，为双击打开查看器留出判定窗口
@@ -2226,29 +2527,45 @@ function saveChanges(): boolean {
 function cancelPreview() {
   if (previewDialog.value.saving) return
   previewDialog.value = { show: false, changes: [], saving: false, error: '' }
+  const closingTab = tabToClose.value
   pendingCloseAfterSave.value = false
   pendingSwitchTab.value = null
+  showCloseConfirm.value = false
+  tabToClose.value = null
+  if (closingTab) resolveCloseDecision(closingTab.id, false)
 }
 
 async function confirmSave() {
-  const conn = connectionStore.currentConnection
   const tab = currentTab.value
-  if (!conn || !tab || previewDialog.value.saving) return
+  if (!tab || previewDialog.value.saving) return
+  if (!connectionStore.hasConnection(tab.connectionId)) {
+    previewDialog.value.error = t('dataTable.loadFailed', { error: 'connection closed' })
+    return
+  }
 
   previewDialog.value.saving = true
   previewDialog.value.error = ''
   try {
-    const result = await browserStore.applyTableChanges(conn.id, tab.database, previewDialog.value.changes)
+    // 必须使用原 Tab 的连接，不能使用断连后切换出的“当前连接”。
+    const changes = previewDialog.value.changes
+    const result = await browserStore.applyTableChanges(tab.connectionId, tab.database, changes)
 
     modifiedCells.value.clear()
     newRows.value = []
     deletedRows.value = []
+    selectedRows.value.clear()
+    tableSessions.delete(tab.id)
     tab.modified = false
     previewDialog.value = { show: false, changes: [], saving: false, error: '' }
 
-    showToast(result.unchanged > 0
-      ? t('dataTable.saveSuccessWithUnchanged', { applied: result.applied, unchanged: result.unchanged })
-      : t('dataTable.saveSuccess', { count: result.applied }))
+    // 影响行数校验（H-13）：UPDATE/DELETE 影响 0 行说明记录已被他人变更或不存在，
+    // 后端对行已不存在会整体回滚报错，这里对返回的 unchanged 做汇总提示，不静默成功。
+    const summary = summarizeApplyResult(changes, result)
+    if (summary.skipped > 0) {
+      showToast(t('dataTable.savePartialNoEffect', { total: summary.total, skipped: summary.skipped }), 'error')
+    } else {
+      showToast(t('dataTable.saveSuccess', { count: summary.effective }))
+    }
 
     const nextTab = pendingSwitchTab.value
     pendingSwitchTab.value = null
@@ -2257,17 +2574,18 @@ async function confirmSave() {
       // 「保存并切换」：保存成功后直接切到目标表，由 activateTab 加载数据，避免重复刷新当前表
       showCloseConfirm.value = false
       await activateTab(nextTab)
+    } else if (pendingCloseAfterSave.value) {
+      const closingTab = tabToClose.value
+      pendingCloseAfterSave.value = false
+      closeAfterSave()
+      if (closingTab) resolveCloseDecision(closingTab.id, true)
     } else {
       await loadData()
-
-      if (pendingCloseAfterSave.value) {
-        pendingCloseAfterSave.value = false
-        closeAfterSave()
-      }
     }
   } catch (e) {
     console.error('Save failed:', e)
     previewDialog.value.error = String(e)
+    // 保存失败时保留标签和草稿；外部批量关闭继续等待用户处理，不提前断开连接。
   } finally {
     previewDialog.value.saving = false
   }
@@ -2284,16 +2602,128 @@ function formatCellValue(value: unknown, colIndex: number): string {
   return str
 }
 
-function getCellTitle(value: unknown): string {
-  if (value === null || value === undefined) return 'NULL'
-  return String(value)
-}
-
 function getCellClass(value: unknown): string {
   if (value === null || value === undefined) return 'type-null'
   if (typeof value === 'number') return 'type-number'
   if (typeof value === 'boolean') return 'type-boolean'
   return 'type-string'
+}
+
+// ---------- 单元格长文本 hover 预览 ----------
+// 自定义浮层替代原生 title：JSON 自动格式化、可换行滚动，原生 title 会把长文本挤成单行
+const CELL_PREVIEW_MIN_LENGTH = 60
+const CELL_PREVIEW_MAX_CHARS = 20000
+
+const cellPreview = reactive({
+  show: false,
+  x: 0,
+  y: 0,
+  formatted: '',
+  truncated: false
+})
+
+let cellPreviewTimer: ReturnType<typeof setTimeout> | null = null
+let cellPreviewHideTimer: ReturnType<typeof setTimeout> | null = null
+
+/** JSON 文本按 2 空格缩进格式化；解析失败则按原文展示 */
+function formatCellPreview(text: string): string {
+  const trimmed = text.trim()
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2)
+    } catch {
+      // 非法 JSON，按原文展示
+    }
+  }
+  return text
+}
+
+function showCellPreview(event: MouseEvent, rowIndex: number, cellIndex: number, cell: unknown) {
+  if (cellPreviewTimer) {
+    clearTimeout(cellPreviewTimer)
+    cellPreviewTimer = null
+  }
+  cancelCellPreviewHide()
+  if (cell === null || cell === undefined || isEditing(rowIndex, cellIndex)) return
+  const text = String(cell)
+  if (text.length <= CELL_PREVIEW_MIN_LENGTH) return
+  const td = event.currentTarget as HTMLElement
+  // 浮层显示期间隐藏滚动容器滚动条：macOS overlay 滚动条会绘制在 fixed 浮层之上造成割裂
+  suppressScrollerScrollbar(td.closest('.table-container'))
+  const rect = td.getBoundingClientRect()
+  cellPreviewTimer = setTimeout(() => {
+    cellPreview.truncated = text.length > CELL_PREVIEW_MAX_CHARS
+    cellPreview.formatted = cellPreview.truncated
+      ? `${text.slice(0, CELL_PREVIEW_MAX_CHARS)}\n...`
+      : formatCellPreview(text)
+    // 位置：默认贴单元格下方，空间不足时翻到上方，左右夹在视口内
+    const panelWidth = Math.min(560, window.innerWidth - 24)
+    cellPreview.x = Math.max(12, Math.min(rect.left, window.innerWidth - panelWidth - 12))
+    if (rect.bottom + 372 > window.innerHeight) {
+      cellPreview.y = Math.max(12, rect.top - 372)
+    } else {
+      cellPreview.y = rect.bottom + 6
+    }
+    cellPreview.show = true
+  }, 350)
+}
+
+function hideCellPreview() {
+  if (cellPreviewTimer) {
+    clearTimeout(cellPreviewTimer)
+    cellPreviewTimer = null
+  }
+  // 延迟隐藏：给鼠标移入浮层留出间隙，浮层内可滚动/查看
+  if (cellPreviewHideTimer) clearTimeout(cellPreviewHideTimer)
+  cellPreviewHideTimer = setTimeout(() => {
+    cellPreview.show = false
+    // 查看器打开期间不恢复滚动条，由查看器关闭时统一恢复，避免弹窗淡入前闪现
+    if (!cellViewer.value.show) restoreScrollerScrollbar()
+  }, 150)
+}
+
+/** 立即收起预览浮层（不恢复滚动条，恢复时机由调用方决定） */
+function dismissCellPreviewImmediate() {
+  if (cellPreviewTimer) {
+    clearTimeout(cellPreviewTimer)
+    cellPreviewTimer = null
+  }
+  cancelCellPreviewHide()
+  cellPreview.show = false
+}
+
+function cancelCellPreviewHide() {
+  if (cellPreviewHideTimer) {
+    clearTimeout(cellPreviewHideTimer)
+    cellPreviewHideTimer = null
+  }
+}
+
+// 预览期间滚动条隐藏/恢复：非 overlay 滚动条占位，用等宽 padding 补偿避免表格横向跳动
+let previewScroller: HTMLElement | null = null
+let previewScrollbarGap = 0
+
+function suppressScrollerScrollbar(scroller: HTMLElement | null) {
+  if (!scroller) return
+  if (previewScroller === scroller) return
+  restoreScrollerScrollbar()
+  const gap = scroller.offsetWidth - scroller.clientWidth
+  previewScrollbarGap = Math.max(0, gap)
+  previewScroller = scroller
+  scroller.classList.add('previewing')
+  if (previewScrollbarGap > 0) {
+    scroller.style.paddingRight = `${previewScrollbarGap}px`
+  }
+}
+
+function restoreScrollerScrollbar() {
+  if (!previewScroller) return
+  previewScroller.classList.remove('previewing')
+  previewScroller.style.paddingRight = ''
+  previewScroller = null
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -2547,6 +2977,7 @@ defineExpose({
   openTable,
   switchToTable: switchTab,
   closeTableById,
+  requestCloseById,
   closeConnectionTables,
   showImportDialog,
   showExportDialog,
@@ -2743,6 +3174,9 @@ defineExpose({
   flex: 1;
   overflow: auto;
   position: relative;
+  /* 禁用浏览器滚动锚定：锚定补偿与虚拟 spacer 的布局变化互相触发，
+     会形成 60Hz 级 ±1px 的内容抖动（拖动滚动条时表现为数据区抖动） */
+  overflow-anchor: none;
 }
 
 table {
@@ -3019,6 +3453,55 @@ td.is-null {
   color: var(--text-primary);
 }
 
+/* 单元格长文本 hover 预览浮层（Teleport 到 body），样式对齐 context-menu 等浮层规范 */
+.cell-preview-panel {
+  position: fixed;
+  z-index: 1000;
+  width: min(560px, calc(100vw - 24px));
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+  background: var(--overlay);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+}
+
+.cell-preview-content {
+  margin: 0;
+  padding: var(--space-3);
+  overflow: auto;
+  min-height: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text-primary);
+}
+
+.cell-preview-footer {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  height: var(--control-height-sm);
+  align-items: center;
+  border-top: 1px solid var(--hairline);
+  color: var(--text-tertiary);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+/* 预览浮层显示期间隐藏滚动容器滚动条：macOS overlay 滚动条会绘制在 fixed 浮层之上造成割裂 */
+.table-container.previewing {
+  scrollbar-width: none;
+}
+
+.table-container.previewing::-webkit-scrollbar {
+  display: none;
+}
+
 /* 编辑输入框 (Professional Hard-edged — 中性灰边框，不再主题色) */
 .edit-input {
   width: 100%;
@@ -3033,10 +3516,29 @@ td.is-null {
   transition: border-color var(--duration-fast);
   /* 编辑态允许选中文本（覆盖 td 的 user-select: none） */
   user-select: text;
+  /* 阻止编辑框滚动到边界后把滚动链传递给外层表格容器 */
+  overscroll-behavior-x: contain;
 }
 
 .edit-input:focus {
   border-color: var(--border-strong);
+}
+
+/* 编辑 NULL 单元格的「当前为 NULL」标识：悬浮在输入框右侧，不拦截鼠标输入 */
+.null-edit-badge {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 1;
+  pointer-events: none;
+  padding: 0 4px;
+  font-size: 10px;
+  font-style: italic;
+  color: var(--text-tertiary);
+  background: var(--canvas);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
 }
 
 /* 编辑器包装器 */
@@ -3478,12 +3980,28 @@ td.editing::before {
 }
 
 .btn-primary {
-  background: var(--success-500);
-  color: white;
-  border: none;
+  border: 1px solid var(--brand-500);
+  background: var(--brand-500);
+  color: #fff;
   padding: 8px 16px;
-  border-radius: 4px;
+  border-radius: 2px;
   cursor: pointer;
+  transition: var(--transition-colors);
+}
+
+.btn-primary:hover:not(:disabled) {
+  border-color: var(--brand-600);
+  background: var(--brand-600);
+}
+
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-primary.btn-sm {
+  padding: 4px 12px;
+  font-size: var(--text-xs);
 }
 
 .btn-secondary {

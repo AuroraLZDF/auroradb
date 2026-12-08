@@ -195,7 +195,12 @@
           <!-- SQL 编辑器视图 -->
           <div v-if="activeTab?.type === 'sql'" class="sql-view">
             <!-- 用 tab id 作为 key：切换 SQL Tab 时重新初始化编辑器，避免上一个 Tab 的 SQL/结果串到新 Tab -->
-            <SqlEditor :key="activeTab.id" :tabId="activeTab.id" :connection-id="(activeTab as SqlTab).connectionId" />
+            <SqlEditor
+              :key="activeTab.id"
+              :tabId="activeTab.id"
+              :connection-id="(activeTab as SqlTab).connectionId"
+              :database="(activeTab as SqlTab).database"
+            />
           </div>
 
           <!-- 控制台视图 -->
@@ -258,6 +263,7 @@ import { useConnectionStore, type ConnectionStatus } from '@/stores/connection'
 import { useSavedConnectionsStore } from '@/stores/savedConnections'
 import type { DatabaseObject } from '@/stores/dataBrowser'
 import { nextSqlTabId, nextTabCounter, resolveTabConnectionId } from '@/utils/tabConnection'
+import { canAutoRunSql, resolveSqlTabTarget } from '@/utils/sqlTarget'
 
 // Tab 类型定义
 interface ObjectsTab {
@@ -279,6 +285,8 @@ interface SqlTab {
   title: string
   /** 该 Tab 打开时绑定的连接 id（空串表示未绑定，回退全局当前连接） */
   connectionId: string
+  /** 该 Tab 的执行库/schema；空串表示旧草稿或尚未选择，不得使用侧栏全局库自动执行 */
+  database?: string
 }
 
 interface ConsoleTab {
@@ -498,17 +506,20 @@ function allocateSqlTabId(): { id: string; index: number } {
   return { id: nextSqlTabId('sql-', existingIds), index }
 }
 
-function closeTab(tabId: string) {
+async function closeTab(tabId: string) {
   const tab = tabs.value.find(t => t.id === tabId)
   if (!tab) return
 
-  // 如果是表 Tab，先让 DataTable 决定能否立即关闭：
-  // 有未保存修改时它会弹确认框并保留该表，此时外层 Tab 也先不动，
-  // 等确认关闭后由 table-closed 事件收尾，避免两边状态不同步
+  // 表 Tab 统一走异步关闭流程：后台脏标签会先恢复自己的会话再确认/保存。
   if (tab.type === 'table') {
     const tableTab = tab as TableTab
+    setActiveTab(tabId)
     const internalTabId = `${tableTab.connectionId}.${tableTab.database}.${tableTab.tableName}`
-    if (dataTableRef.value?.closeTableById(internalTabId) === false) return
+    const allowed = await dataTableRef.value?.requestCloseById?.(internalTabId)
+    if (allowed === false) return
+    // 立即关闭时 DataTable 已 emit；若外层仍存在（例如未挂载 ref），兜底移除。
+    if (tabs.value.some(t => t.id === tabId) && allowed === true) removeTab(tabId)
+    return
   }
 
   // SQL Tab 有未保存内容时先确认，避免误关丢失草稿
@@ -549,10 +560,13 @@ function removeTab(tabId: string) {
 
   tabs.value.splice(index, 1)
 
-  // 如果关闭的是当前激活的 tab，切换到前一个 tab
+  // 如果关闭的是当前激活的 tab，切换到前一个 tab。
+  // 编程式激活必须与用户点击走同一 switchTab 流程：表 Tab 会经 DataTable.openTable
+  // 立即恢复自己的会话（当前表已是 DataTable 活动表时 openTable 会自动跳过，不会重载），
+  // 否则批量关闭后相邻 Tab 需要二次点击才能恢复编辑。
   if (activeTabId.value === tabId) {
     const newIndex = Math.max(0, index - 1)
-    setActiveTab(tabs.value[newIndex]?.id || 'objects')
+    switchTab(tabs.value[newIndex]?.id || 'objects')
   }
 }
 
@@ -590,16 +604,29 @@ async function openTable(connectionId: string, database: string, tableName: stri
   dataTableRef.value?.openTable(connectionId, database, tableName)
 }
 
+/** 侧栏 currentDatabase 可能属于另一个连接；只采用与目标连接匹配的库。 */
+function defaultDatabaseForConnection(connectionId: string): string {
+  if (!connectionId) return ''
+  const selectedKey = props.selectedDatabase || ''
+  if (selectedKey.startsWith(`${connectionId}.`) && browserStore.currentDatabase) {
+    return browserStore.currentDatabase
+  }
+  return connStore.activeConnections.find(c => c.id === connectionId)?.database || ''
+}
+
 // 新建 SQL 查询
 function newSqlQuery() {
   const { id: tabId, index } = allocateSqlTabId()
+  const connectionId = props.currentConnection?.id ?? ''
+  const database = defaultDatabaseForConnection(connectionId)
   const newTab: SqlTab = {
     id: tabId,
     type: 'sql',
     title: `Query ${index}`,
-    // 记录创建时的连接，之后切到其它连接也不影响本 Tab 的执行目标
-    connectionId: props.currentConnection?.id ?? '',
+    connectionId,
+    database,
   }
+  editorTabs.setTarget(tabId, { connectionId, database })
   tabs.value.push(newTab)
   setActiveTab(tabId)
 }
@@ -612,9 +639,11 @@ function openSqlFile(fileName: string, content: string) {
     type: 'sql',
     title: fileName || `Query ${index}`,
     connectionId: props.currentConnection?.id ?? '',
+    database: defaultDatabaseForConnection(props.currentConnection?.id ?? ''),
   }
   // 先写入内容再挂 Tab：SqlEditor 以 tab id 为 key 重新挂载时从 store 读取
   editorTabs.setSql(tabId, content)
+  editorTabs.setTarget(tabId, { connectionId: newTab.connectionId, database: newTab.database || '' })
   editorTabs.markClean(tabId)
   tabs.value.push(newTab)
   setActiveTab(tabId)
@@ -627,17 +656,31 @@ function openSqlWithContent(
   connectionId?: string,
   params?: Record<string, string>,
   autoRun = false,
+  database?: string,
 ) {
   const { id: tabId, index } = allocateSqlTabId()
+  const fallbackConnectionId = connectionId || props.currentConnection?.id || ''
+  const target = resolveSqlTabTarget({
+    connectionId,
+    database,
+    currentConnectionId: props.currentConnection?.id,
+    currentDatabase: autoRun
+      ? ''
+      : defaultDatabaseForConnection(fallbackConnectionId),
+    autoRun,
+  })
   const newTab: SqlTab = {
     id: tabId,
     type: 'sql',
     title: title || `Query ${index}`,
-    connectionId: connectionId || props.currentConnection?.id || '',
+    connectionId: target.connectionId,
+    database: target.database,
   }
   editorTabs.setSql(tabId, sql)
+  editorTabs.setTarget(tabId, target)
   editorTabs.markClean(tabId)
-  if (autoRun) editorTabs.scheduleRun(tabId, params)
+  // 自动执行必须同时具备明确连接和数据库；缺失时只打开编辑器。
+  if (autoRun && canAutoRunSql(target)) editorTabs.scheduleRun(tabId, params)
   tabs.value.push(newTab)
   setActiveTab(tabId)
 }
@@ -684,14 +727,21 @@ function restoreDrafts() {
   const savedIds = editorTabs.restoredTabIds()
   if (savedIds.length === 0) return
 
-  // 草稿里没有历史连接信息，恢复时统一绑定当前连接
-  const connectionId = props.currentConnection?.id ?? ''
-  // 避免重复恢复：tab 已存在就跳过
+  // 优先恢复草稿自身的连接；旧草稿无连接信息时才绑定当前连接，数据库缺失则保持未选择。
+  const fallbackConnectionId = props.currentConnection?.id ?? ''
   const existingIds = new Set(tabs.value.map(t => t.id))
   let activated = false
   for (const id of savedIds) {
     if (existingIds.has(id)) continue
-    const newTab: SqlTab = { id, type: 'sql', title: 'Query', connectionId }
+    const draft = editorTabs.tabs[id]
+    const connectionId = draft?.connectionId || fallbackConnectionId
+    const newTab: SqlTab = {
+      id,
+      type: 'sql',
+      title: 'Query',
+      connectionId,
+      database: draft?.database || '',
+    }
     tabs.value.push(newTab)
     if (!activated) {
       setActiveTab(id)
@@ -720,55 +770,47 @@ onMounted(() => {
   }
 })
 
-// 关闭指定数据库下的所有表Tab
-function closeDatabaseTabs(connectionId: string, database: string) {
-  const tabsToClose = tabs.value.filter(t => 
-    t.type === 'table' && 
-    (t as TableTab).connectionId === connectionId && 
-    (t as TableTab).database === database
-  )
-  
-  tabsToClose.forEach(tab => {
-    const index = tabs.value.findIndex(t => t.id === tab.id)
-    if (index !== -1) {
-      // 通知 DataTable 关闭；有未保存修改时会延后到确认结果，外层 Tab 由 table-closed 收尾
-      const tableTab = tab as TableTab
-      const internalTabId = `${tableTab.connectionId}.${tableTab.database}.${tableTab.tableName}`
-      if (dataTableRef.value?.closeTableById(internalTabId) === false) return
+// 串行关闭匹配的表 Tab；任一未保存确认被取消则返回 false，调用方必须中止后续断连/删库。
+async function closeTableTabs(predicate: (tab: TableTab) => boolean): Promise<boolean> {
+  const tabsToClose = tabs.value.filter(t => t.type === 'table' && predicate(t as TableTab)) as TableTab[]
+  const activeWasIncluded = tabsToClose.some(t => t.id === activeTabId.value)
 
-      tabs.value.splice(index, 1)
-    }
-  })
-  
-  // 如果当前激活的tab被关闭了，切换到对象tab
-  if (tabsToClose.some(t => t.id === activeTabId.value)) {
-    setActiveTab('objects')
+  for (const tableTab of tabsToClose) {
+    // 前一个 Tab 的保存/关闭可能已通过 emit 移除外层 Tab；已不存在则跳过。
+    if (!tabs.value.some(t => t.id === tableTab.id)) continue
+    setActiveTab(tableTab.id)
+    const internalTabId = `${tableTab.connectionId}.${tableTab.database}.${tableTab.tableName}`
+    const allowed = dataTableRef.value?.requestCloseById
+      ? await dataTableRef.value.requestCloseById(internalTabId)
+      : dataTableRef.value?.closeTableById(internalTabId) ?? true
+    if (!allowed) return false
+    // 等待 table-closed -> removeTab 完成；下一轮 setActiveTab 才不会与自动激活竞争。
+    await nextTick()
+
+    const index = tabs.value.findIndex(t => t.id === tableTab.id)
+    if (index !== -1) removeTab(tableTab.id)
   }
+
+  if (activeWasIncluded && !tabs.value.some(t => t.id === activeTabId.value)) setActiveTab('objects')
+  return true
+}
+
+// 关闭指定数据库下的所有表Tab
+function closeDatabaseTabs(connectionId: string, database: string): Promise<boolean> {
+  return closeTableTabs(tab => tab.connectionId === connectionId && tab.database === database)
+}
+
+// 关闭指定表名列表的表 Tab（删表前复用同一套保存确认链路）；任一取消返回 false
+function closeTableTabsByNames(connectionId: string, database: string, names: string[]): Promise<boolean> {
+  const nameSet = new Set(names)
+  return closeTableTabs(
+    tab => tab.connectionId === connectionId && tab.database === database && nameSet.has(tab.tableName)
+  )
 }
 
 // 关闭指定连接的所有表Tab
-function closeConnectionTabs(connectionId: string) {
-  const tabsToClose = tabs.value.filter(t => 
-    t.type === 'table' && 
-    (t as TableTab).connectionId === connectionId
-  )
-  
-  tabsToClose.forEach(tab => {
-    const index = tabs.value.findIndex(t => t.id === tab.id)
-    if (index !== -1) {
-      // 通知 DataTable 关闭；有未保存修改时会延后到确认结果，外层 Tab 由 table-closed 收尾
-      const tableTab = tab as TableTab
-      const internalTabId = `${tableTab.connectionId}.${tableTab.database}.${tableTab.tableName}`
-      if (dataTableRef.value?.closeTableById(internalTabId) === false) return
-
-      tabs.value.splice(index, 1)
-    }
-  })
-  
-  // 如果当前激活的tab被关闭了，切换到对象tab
-  if (tabsToClose.some(t => t.id === activeTabId.value)) {
-    setActiveTab('objects')
-  }
+function closeConnectionTabs(connectionId: string): Promise<boolean> {
+  return closeTableTabs(tab => tab.connectionId === connectionId)
 }
 
 // 暴露方法供父组件调用
@@ -782,6 +824,7 @@ defineExpose({
   openErDiagramTab,
   closeTab,
   closeDatabaseTabs,
+  closeTableTabsByNames,
   closeConnectionTabs,
   activeTabId,
 })

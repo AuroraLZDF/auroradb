@@ -4,7 +4,9 @@ use super::connection::{
     execute_with_audit, fail, ConnectionManagerState, ImportProgressPayload,
 };
 use auroradb_core::audit::AuditLog;
+use auroradb_core::connection::driver::DriverKind;
 use auroradb_core::connection::transfer::{ImportProgress, ImportReporter};
+use auroradb_core::sql::{classify_sql, SqlKind};
 use auroradb_pro::er_diagram::{get_er_diagram_data as fetch_er_diagram, ErDiagramData};
 use auroradb_pro::explain::{explain as explain_sql_plan, ExplainPlan};
 use auroradb_pro::global_search::{
@@ -43,7 +45,16 @@ pub async fn compare_schemas(
     .map_err(|e| fail(&e))
 }
 
-/// 将 Schema 差异迁移脚本逐条应用到目标库，遇错即停并返回失败序号
+/// 将 Schema 差异迁移脚本应用到目标库，返回应用结果与失败序号。
+///
+/// 按目标方言的事务能力分两种策略：
+/// - 可事务化（MySQL 纯 DML、PostgreSQL、SQLite）：全部语句包进单个事务，
+///   任一语句失败即回滚，返回 applied=0——所有语句要么全部生效要么全部不生效。
+///   PostgreSQL / SQLite 的 DDL 本身就是事务性的（可随事务回滚），与 MySQL DDL
+///   的服务器隐式提交是方言差异，因此这两种方言无需区分迁移内容是否含 DDL；
+/// - 不可事务化（MySQL 含 DDL，DDL 已随自动提交生效；PG 目标库为非主池库——
+///   事务固定钉扎在主池，附加池无法共享事务）：逐条执行、失败即停，
+///   返回失败序号（failed_at），MySQL 场景错误信息告知已生效条数与后续处理方式。
 #[command]
 pub async fn apply_schema_diff(
     state: State<'_, ConnectionManagerState>,
@@ -52,14 +63,101 @@ pub async fn apply_schema_diff(
     database: String,
     statements: Vec<String>,
 ) -> Result<ApplySchemaDiffResult, String> {
+    let manager = state.manager.read().await;
+    let config = manager
+        .connection_snapshot(&connection_id)
+        .await
+        .map_err(|e| fail(&e))?
+        .config;
+    let driver = config.driver;
 
+    let is_mysql = driver == DriverKind::MySql;
+    // 仅 MySQL 需要按迁移内容区分：DDL 会隐式提交、无法用事务保证原子性；
+    // PG / SQLite 的 DDL 可随事务回滚，全部走事务路径
+    let contains_ddl = is_mysql
+        && statements
+            .iter()
+            .any(|sql| classify_sql(sql) == SqlKind::Ddl);
+
+    // 是否可用持久事务 API 包住整个迁移：
+    // - MySQL：仅纯 DML（含 DDL 会隐式提交，无法回滚）；
+    // - PostgreSQL：DDL 事务性，但事务固定钉扎在主池上，目标库为非主池库
+    //   （执行器按库名另建附加池）时无法在事务中跨池执行，保持逐条执行；
+    //   主池判定与执行器的 pg_needs_target_pool 规则一致；
+    // - SQLite：单文件库只有主池，DDL 同样事务性，始终可事务化。
+    let can_transact = match driver {
+        DriverKind::MySql => !contains_ddl,
+        DriverKind::Postgres => {
+            let current_db = manager
+                .get_status(&connection_id)
+                .await
+                .ok()
+                .and_then(|status| status.database);
+            pg_uses_main_pool(&database, config.database.as_deref(), current_db.as_deref())
+        }
+        // SQLite 池 max=1：事务期间连接被钉扎出池、所有语句固定在其上执行，
+        // 不存在与池内其他连接的并发争用
+        DriverKind::Sqlite => true,
+    };
+
+    // 可事务化迁移：持久事务包裹，任一语句失败即回滚全部。
+    // 语句仍经 manager.execute 逐条下发——事务进行中时执行器会自动复用
+    // begin_transaction 钉扎的事务连接（MySQL / PG / SQLite 执行路径均如此），
+    // 不存在每条语句各自 acquire 而脱离事务的问题。
+    if can_transact {
+        manager
+            .begin_transaction(&connection_id)
+            .await
+            .map_err(|e| fail(&e))?;
+        for (idx, sql) in statements.iter().enumerate() {
+            if let Err(e) =
+                execute_with_audit(&state, &audit, &connection_id, &database, sql).await
+            {
+                // 回滚后所有语句都未生效；回滚本身失败也要如实告知
+                let detail = match manager.rollback_transaction(&connection_id).await {
+                    Ok(()) => format!("{}；事务已回滚，{} 条语句均未生效", e, idx),
+                    Err(rollback_error) => format!("{}；事务回滚失败：{}", e, rollback_error),
+                };
+                return Ok(ApplySchemaDiffResult {
+                    applied: 0,
+                    failed_at: Some(idx + 1),
+                    error: Some(detail),
+                });
+            }
+        }
+        if let Err(e) = manager.commit_transaction(&connection_id).await {
+            // 提交失败时事务被丢弃（sqlx 落回滚），语句同样未生效
+            return Ok(ApplySchemaDiffResult {
+                applied: 0,
+                failed_at: None,
+                error: Some(format!("迁移语句已执行但提交事务失败（未生效）：{}", e)),
+            });
+        }
+        return Ok(ApplySchemaDiffResult {
+            applied: statements.len(),
+            failed_at: None,
+            error: None,
+        });
+    }
+
+    // 不可事务化迁移：逐条执行，失败即停并报告已生效条数
+    //（MySQL DDL 会被服务器自动提交，失败前的语句可能已生效，无法回滚；
+    // PG 非主池库走附加池，无法与主池事务共享，保持原有部分生效语义）
     let mut applied = 0usize;
     for (idx, sql) in statements.iter().enumerate() {
         if let Err(e) = execute_with_audit(&state, &audit, &connection_id, &database, sql).await {
+            let detail = if is_mysql {
+                format!(
+                    "{}；前 {} 条语句已生效（MySQL DDL 自动提交，无法回滚），请核对后手动处理剩余部分",
+                    e, applied
+                )
+            } else {
+                e
+            };
             return Ok(ApplySchemaDiffResult {
                 applied,
                 failed_at: Some(idx + 1),
-                error: Some(e),
+                error: Some(detail),
             });
         }
         applied += 1;
@@ -70,6 +168,33 @@ pub async fn apply_schema_diff(
         failed_at: None,
         error: None,
     })
+}
+
+/// PG 目标库是否沿用主池（与执行器的 `pg_needs_target_pool` 规则保持一致）。
+///
+/// PG 的 database 在连接时固定、无法在同一连接内切换；空库表示「未选择库」，
+/// 与连接配置库或主池实际落地库相同都沿用主池，只有真正不同的库才需要附加池。
+/// 事务固定钉扎在主池上，因此只有主池库的迁移才能整体包事务。
+fn pg_uses_main_pool(database: &str, configured: Option<&str>, current: Option<&str>) -> bool {
+    database.is_empty() || configured == Some(database) || current == Some(database)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_uses_main_pool_matches_executor_rule() {
+        // 空库 = 未选择库（SQL 编辑器默认值），沿用主池与服务端默认 search_path
+        assert!(pg_uses_main_pool("", Some("app"), Some("app")));
+        // 与连接配置库相同
+        assert!(pg_uses_main_pool("app", Some("app"), None));
+        // 配置未填库时由服务端决定落地库，与主池实际库相同也沿用主池
+        assert!(pg_uses_main_pool("alice", None, Some("alice")));
+        // 真正不同的库需要附加池，无法与主池事务共享
+        assert!(!pg_uses_main_pool("other", Some("app"), Some("app")));
+        assert!(!pg_uses_main_pool("other", None, None));
+    }
 }
 
 /// 读取服务端会话/进程列表
