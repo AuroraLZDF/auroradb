@@ -207,9 +207,9 @@ async fn compare_table_data_mysql(
         let target_qualified = qualified_name(target_database, &table);
         let fingerprint_expr = fingerprint_expression(&common_cols);
         let (source_count, source_checksum) =
-            table_fingerprint(&source_pool, &source_qualified, &fingerprint_expr).await?;
+            table_fingerprint(source_pool, &source_qualified, &fingerprint_expr).await?;
         let (target_count, target_checksum) =
-            table_fingerprint(&target_pool, &target_qualified, &fingerprint_expr).await?;
+            table_fingerprint(target_pool, &target_qualified, &fingerprint_expr).await?;
 
         if source_count == target_count && source_checksum == target_checksum {
             diff.summary.identical_tables += 1;
@@ -219,8 +219,8 @@ async fn compare_table_data_mysql(
         let mut table_diff = if keyed {
             compare_keyed(
                 &table,
-                &source_pool,
-                &target_pool,
+                source_pool,
+                target_pool,
                 &source_qualified,
                 &target_qualified,
                 &common_cols,
@@ -231,8 +231,8 @@ async fn compare_table_data_mysql(
         } else {
             compare_non_keyed(
                 &table,
-                &source_pool,
-                &target_pool,
+                source_pool,
+                target_pool,
                 &source_qualified,
                 &target_qualified,
                 &common_cols,
@@ -446,7 +446,11 @@ async fn table_fingerprint(
     Ok((count, checksum))
 }
 
+/// 主键相同但内容不同的更新集合：主键值 → (差异列名, 源库格式化新值)
+type KeyedUpdates = Vec<(Vec<String>, Vec<(String, String)>)>;
+
 /// 按主键 keyset 分页流式对比：两侧都按主键排序，双指针归并
+#[allow(clippy::too_many_arguments)]
 async fn compare_keyed(
     table: &str,
     source_pool: &MySqlPool,
@@ -463,7 +467,7 @@ async fn compare_keyed(
     let mut source_cursor = KeyedCursor::new();
     let mut target_cursor = KeyedCursor::new();
     let mut inserts: Vec<Vec<String>> = Vec::new();
-    let mut updates: Vec<(Vec<String>, Vec<(String, String)>)> = Vec::new();
+    let mut updates: KeyedUpdates = Vec::new();
     let mut deletes: Vec<Vec<String>> = Vec::new();
 
     loop {
@@ -586,7 +590,7 @@ fn emit_update_if_changed(
     cols: &[DataColumn],
     source_row: &KeyedRow,
     target_row: &KeyedRow,
-    updates: &mut Vec<(Vec<String>, Vec<(String, String)>)>,
+    updates: &mut KeyedUpdates,
 ) {
     let mut changed: Vec<(String, String)> = Vec::new();
     for (idx, col) in cols.iter().enumerate() {
@@ -695,12 +699,13 @@ async fn fetch_string_rows(pool: &MySqlPool, sql: &str) -> Result<Vec<Vec<Option
 }
 
 /// 组装单表差异（含语句生成）；table 由调用方在结果上回填
+#[allow(clippy::too_many_arguments)]
 fn build_diff(
     table: &str,
     cols: &[DataColumn],
     pk: &[String],
     inserts: Vec<Vec<String>>,
-    updates: Vec<(Vec<String>, Vec<(String, String)>)>,
+    updates: KeyedUpdates,
     deletes: Vec<Vec<String>>,
     skipped_reason: Option<String>,
     include_deletes: bool,
@@ -750,7 +755,7 @@ fn select_expression(cols: &[DataColumn]) -> String {
 /// 指纹表达式：与取值口径一致的列表达式列表
 fn fingerprint_expression(cols: &[DataColumn]) -> String {
     cols.iter()
-        .map(|c| value_expression(c))
+        .map(value_expression)
         .collect::<Vec<_>>()
         .join(", ")
 }
