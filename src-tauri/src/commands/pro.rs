@@ -16,6 +16,7 @@ use auroradb_pro::monitor::{
     get_process_list as fetch_process_list, get_server_metrics as fetch_server_metrics,
     kill_process as kill_server_process, ProcessInfo, ServerMetrics,
 };
+use auroradb_pro::data_diff::{CommonTableInfo, DataApplyGroup, DataDiff, ApplyDataDiffResult};
 use auroradb_pro::schema_diff::{
     compare_schemas as diff_schemas, ApplySchemaDiffResult, SchemaDiff,
 };
@@ -195,6 +196,116 @@ mod tests {
         assert!(!pg_uses_main_pool("other", Some("app"), Some("app")));
         assert!(!pg_uses_main_pool("other", None, None));
     }
+}
+
+/// 对比两个库同名表的数据，返回差异与同步脚本
+///
+/// `tables` 为要对比的表名白名单（空表示全部共有表）；`includeDeletes`
+/// 控制是否生成 DELETE 语句（目标库多余行默认不删，勾选后重新对比才生成）。
+#[command]
+pub async fn compare_table_data(
+    state: State<'_, ConnectionManagerState>,
+    source_connection_id: String,
+    source_database: String,
+    target_connection_id: String,
+    target_database: String,
+    tables: Option<Vec<String>>,
+    include_deletes: bool,
+) -> Result<DataDiff, String> {
+    let manager = state.manager.read().await;
+
+    auroradb_pro::data_diff::compare_table_data(
+        &manager,
+        &source_connection_id,
+        &source_database,
+        &target_connection_id,
+        &target_database,
+        tables,
+        include_deletes,
+    )
+    .await
+    .map_err(|e| fail(&e))
+}
+
+/// 列出两个库的共有表及元信息，供数据对比前勾选
+#[command]
+pub async fn list_common_tables(
+    state: State<'_, ConnectionManagerState>,
+    source_connection_id: String,
+    source_database: String,
+    target_connection_id: String,
+    target_database: String,
+) -> Result<Vec<CommonTableInfo>, String> {
+    let manager = state.manager.read().await;
+
+    auroradb_pro::data_diff::list_common_tables(
+        &manager,
+        &source_connection_id,
+        &source_database,
+        &target_connection_id,
+        &target_database,
+    )
+    .await
+    .map_err(|e| fail(&e))
+}
+
+/// 将数据差异脚本应用到目标库：按表分事务，失败回滚该表并定位报错
+#[command]
+pub async fn apply_data_diff(
+    state: State<'_, ConnectionManagerState>,
+    audit: State<'_, AuditLog>,
+    connection_id: String,
+    database: String,
+    groups: Vec<DataApplyGroup>,
+) -> Result<ApplyDataDiffResult, String> {
+    let manager = state.manager.read().await;
+
+    // 数据同步语句全部为 DML，始终可事务化：按表分事务，
+    // 任一语句失败即回滚该表，已提交的表保持生效
+    let mut applied = 0usize;
+    for group in &groups {
+        manager
+            .begin_transaction(&connection_id)
+            .await
+            .map_err(|e| fail(&anyhow::anyhow!("为表 {} 开启事务失败: {}", group.table, e)))?;
+        for (idx, sql) in group.statements.iter().enumerate() {
+            if let Err(e) = execute_with_audit(&state, &audit, &connection_id, &database, sql).await
+            {
+                // 回滚该表全部语句；已提交的表保持生效
+                let detail = match manager.rollback_transaction(&connection_id).await {
+                    Ok(()) => format!("{}；表 {} 的事务已回滚，该表语句均未生效", e, group.table),
+                    Err(rollback_error) => {
+                        format!("{}；表 {} 的事务回滚失败：{}", e, group.table, rollback_error)
+                    }
+                };
+                return Ok(ApplyDataDiffResult {
+                    applied,
+                    failed_table: Some(group.table.clone()),
+                    failed_at: Some(idx + 1),
+                    error: Some(detail),
+                });
+            }
+        }
+        if let Err(e) = manager.commit_transaction(&connection_id).await {
+            return Ok(ApplyDataDiffResult {
+                applied,
+                failed_table: Some(group.table.clone()),
+                failed_at: None,
+                error: Some(format!(
+                    "表 {} 的语句已执行但提交事务失败（未生效）：{}",
+                    group.table, e
+                )),
+            });
+        }
+        applied += group.statements.len();
+    }
+
+    Ok(ApplyDataDiffResult {
+        applied,
+        failed_table: None,
+        failed_at: None,
+        error: None,
+    })
 }
 
 /// 读取服务端会话/进程列表

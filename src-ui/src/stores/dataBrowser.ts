@@ -214,6 +214,59 @@ export interface ApplySchemaDiffResult {
   error: string | null
 }
 
+/** 数据对比汇总：compared_tables 含差异表与跳过表，identical_tables 为指纹一致被跳过的表 */
+export interface DataDiffSummary {
+  compared_tables: number
+  identical_tables: number
+  inserted_rows: number
+  updated_rows: number
+  deleted_rows: number
+}
+
+/** 单表数据差异：delete_statements 仅在对比时勾选「生成 DELETE」后非空 */
+export interface DataTableDiff {
+  name: string
+  keyed: boolean
+  inserted_rows: number
+  updated_rows: number
+  deleted_rows: number
+  insert_statements: string[]
+  update_statements: string[]
+  delete_statements: string[]
+  skipped_reason: string | null
+}
+
+/** 共有表清单条目：供数据对比前勾选；行数为 InnoDB 估算值 */
+export interface CommonTableInfo {
+  name: string
+  source_rows: number | null
+  target_rows: number | null
+  keyed: boolean
+  skipped: boolean
+}
+
+/** 数据对比结果：source 为基准，target 为待同步 */
+export interface DataDiff {
+  source_database: string
+  target_database: string
+  tables: DataTableDiff[]
+  summary: DataDiffSummary
+}
+
+/** 一张表的待应用语句组 */
+export interface DataApplyGroup {
+  table: string
+  statements: string[]
+}
+
+/** 数据差异脚本执行结果：按表分事务，失败时定位到表与语句序号 */
+export interface ApplyDataDiffResult {
+  applied: number
+  failed_table: string | null
+  failed_at: number | null
+  error: string | null
+}
+
 /** SHOW FULL PROCESSLIST 中的一行 */
 export interface ProcessInfo {
   id: number
@@ -729,6 +782,54 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     })
   }
 
+  /** 列出两个库的共有表及元信息，供数据对比前勾选 */
+  async function listCommonTables(
+    sourceConnectionId: string,
+    sourceDatabase: string,
+    targetConnectionId: string,
+    targetDatabase: string
+  ): Promise<CommonTableInfo[]> {
+    const result = await tauriInvoke<CommonTableInfo[] | null>('list_common_tables', {
+      sourceConnectionId,
+      sourceDatabase,
+      targetConnectionId,
+      targetDatabase
+    })
+    return Array.isArray(result) ? result : []
+  }
+
+  /** 对比两个库同名表的数据；tables 为白名单（空数组 = 全部），includeDeletes 控制是否生成 DELETE */
+  async function compareTableData(
+    sourceConnectionId: string,
+    sourceDatabase: string,
+    targetConnectionId: string,
+    targetDatabase: string,
+    tables: string[] | null,
+    includeDeletes: boolean
+  ): Promise<DataDiff> {
+    return await tauriInvoke('compare_table_data', {
+      sourceConnectionId,
+      sourceDatabase,
+      targetConnectionId,
+      targetDatabase,
+      tables: tables && tables.length > 0 ? tables : null,
+      includeDeletes
+    })
+  }
+
+  /** 将数据差异脚本应用到目标库，按表分事务，失败回滚该表并定位报错 */
+  async function applyDataDiff(
+    connectionId: string,
+    database: string,
+    groups: DataApplyGroup[]
+  ): Promise<ApplyDataDiffResult> {
+    return await tauriInvoke<ApplyDataDiffResult>('apply_data_diff', {
+      connectionId,
+      database,
+      groups
+    })
+  }
+
   /** 读取实例当前会话列表（SHOW FULL PROCESSLIST） */
   async function getProcessList(connectionId: string): Promise<ProcessInfo[]> {
     return await tauriInvoke<ProcessInfo[]>('get_process_list', { connectionId })
@@ -820,6 +921,9 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     listDatabases,
     compareSchemas,
     applySchemaDiff,
+    listCommonTables,
+    compareTableData,
+    applyDataDiff,
     applyTableChanges,
     executeSql,
     dropTables,

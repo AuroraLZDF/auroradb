@@ -59,13 +59,39 @@
       </div>
 
       <Button
-        variant="primary"
+        :variant="mode === 'data' ? 'secondary' : 'primary'"
+        :class="{ 'refresh-btn': mode === 'data' }"
+        :icon="mode === 'data' ? RefreshCw : Play"
         :loading="comparing"
         :disabled="!canCompare"
         @click="runCompare()"
       >
-        <Play :size="14" /> {{ t('schemaDiff.compare') }}
+        {{ mode === 'data' ? t('schemaDiff.refreshTables') : t('schemaDiff.compare') }}
       </Button>
+    </div>
+
+    <!-- 模式切换：结构 | 数据 -->
+    <div class="mode-bar">
+      <div class="mode-tabs">
+        <button
+          class="mode-tab"
+          :class="{ active: mode === 'structure' }"
+          @click="setMode('structure')"
+        >
+          <GitCompare :size="14" /> {{ t('schemaDiff.modeStructure') }}
+        </button>
+        <button
+          class="mode-tab"
+          :class="{ active: mode === 'data' }"
+          @click="setMode('data')"
+        >
+          <Database :size="14" /> {{ t('schemaDiff.modeData') }}
+        </button>
+      </div>
+      <label v-if="mode === 'data'" class="delete-toggle" :title="t('schemaDiff.deleteWarning')">
+        <input v-model="includeDeletes" type="checkbox" />
+        <span>{{ t('schemaDiff.includeDeletes') }}</span>
+      </label>
     </div>
 
     <div v-if="usesScopes" class="scope-hint">
@@ -89,13 +115,63 @@
     </div>
 
     <!-- 空状态 -->
-    <div v-if="!diff" class="diff-empty">
+    <div v-if="!hasResult && !tableSelectorVisible" class="diff-empty">
       <GitCompare :size="40" class="empty-icon" />
       <p>{{ t('schemaDiff.emptyTitle') }}</p>
       <span>{{ t('schemaDiff.emptyHint') }}</span>
     </div>
 
-    <template v-else>
+    <!-- 数据模式：先选择要对比的表 -->
+    <div v-else-if="tableSelectorVisible" class="table-selector">
+      <div class="selector-header">
+        <div class="selector-title">
+          <h3>{{ t('schemaDiff.dataSelectTables') }}</h3>
+          <span class="selector-hint">{{ t('schemaDiff.dataSelectHint', { count: selectableCommonTables.length }) }}</span>
+        </div>
+        <div class="selector-tools">
+          <input
+            v-model="tableSearch"
+            class="selector-search"
+            :placeholder="t('schemaDiff.dataSearchTable')"
+          />
+          <Button size="xs" variant="text" @click="selectAllCommonTables(true)">{{ t('schemaDiff.selectAll') }}</Button>
+          <Button size="xs" variant="text" @click="selectAllCommonTables(false)">{{ t('schemaDiff.selectNone') }}</Button>
+        </div>
+      </div>
+      <div class="selector-list">
+        <label
+          v-for="table in filteredCommonTables"
+          :key="table.name"
+          class="selector-item"
+          :class="{ disabled: table.skipped }"
+        >
+          <input
+            type="checkbox"
+            :checked="selectedTables.has(table.name)"
+            :disabled="table.skipped"
+            @change="toggleTableSelection(table.name, ($event.target as HTMLInputElement).checked)"
+          />
+          <span class="selector-name" :title="table.name">{{ table.name }}</span>
+          <span class="selector-rows">~{{ table.source_rows ?? '?' }} / ~{{ table.target_rows ?? '?' }}</span>
+          <span v-if="table.skipped" class="badge changed">{{ t('schemaDiff.skipped') }}</span>
+          <span v-else-if="!table.keyed" class="badge changed" :title="t('schemaDiff.noKeyedHint')">{{ t('schemaDiff.appendOnly') }}</span>
+        </label>
+        <div v-if="filteredCommonTables.length === 0" class="list-empty">{{ t('schemaDiff.dataNoCommonTables') }}</div>
+      </div>
+      <div class="selector-footer">
+        <span>{{ t('schemaDiff.selectedCount', { count: selectedTables.size }) }}</span>
+        <Button
+          variant="primary"
+          :loading="comparing"
+          :disabled="selectedTables.size === 0"
+          @click="executeDataCompare"
+        >
+          <Play :size="14" /> {{ t('schemaDiff.executeDataCompare') }}
+        </Button>
+      </div>
+    </div>
+
+    <template v-if="mode === 'structure' && diff">
       <!-- 概览 -->
       <div class="summary-bar">
         <div class="summary-group">
@@ -234,10 +310,150 @@
       </div>
     </template>
 
+    <template v-else-if="mode === 'data' && dataDiff">
+      <!-- 数据差异概览 -->
+      <div class="summary-bar">
+        <div class="summary-group">
+          <span class="summary-label">{{ t('schemaDiff.dataSummaryTables') }}</span>
+          <span class="summary-chip changed">{{ dataDiff.summary.compared_tables }}</span>
+          <span class="summary-chip added">{{ t('schemaDiff.dataIdentical', { count: dataDiff.summary.identical_tables }) }}</span>
+        </div>
+        <div class="summary-group">
+          <span class="summary-label">{{ t('schemaDiff.insertRows') }}</span>
+          <span class="summary-chip added">{{ dataDiff.summary.inserted_rows }}</span>
+        </div>
+        <div class="summary-group">
+          <span class="summary-label">{{ t('schemaDiff.updateRows') }}</span>
+          <span class="summary-chip changed">{{ dataDiff.summary.updated_rows }}</span>
+        </div>
+        <div class="summary-group">
+          <span class="summary-label">{{ t('schemaDiff.deleteRows') }}</span>
+          <span class="summary-chip removed">{{ dataDiff.summary.deleted_rows }}</span>
+        </div>
+        <Button
+          size="sm"
+          :icon="Copy"
+          :disabled="dataStatements.length === 0"
+          @click="copyStatements(dataStatements, 'data-all')"
+        >
+          {{ copiedKey === 'data-all' ? t('common.copied') : t('schemaDiff.copyAll') }}
+        </Button>
+        <Button
+          size="sm"
+          variant="danger"
+          :icon="Zap"
+          :loading="applyingData"
+          :disabled="dataGroups.length === 0 || applyingData || !canApply"
+          :title="!canApply ? t('schemaDiff.crossDatabaseApplyUnsupported') : ''"
+          @click="applyDataGroups(dataGroups)"
+        >
+          {{ t('schemaDiff.applyAllData') }}
+        </Button>
+      </div>
+
+      <div v-if="dataDiff.tables.length === 0" class="diff-empty compact">
+        <CheckCircle2 :size="32" class="empty-icon success" />
+        <p>{{ t('schemaDiff.dataNoDiff') }}</p>
+      </div>
+
+      <div v-else class="diff-main">
+        <!-- 左侧：表列表 -->
+        <div class="table-list">
+          <div class="filter-tabs">
+            <button
+              v-for="tab in dataFilterTabs"
+              :key="tab.key"
+              class="filter-tab"
+              :class="{ active: dataFilter === tab.key }"
+              @click="dataFilter = tab.key"
+            >
+              {{ tab.label }} {{ tab.count }}
+            </button>
+          </div>
+          <div class="table-items">
+            <div
+              v-for="table in filteredDataTables"
+              :key="table.name"
+              class="table-item"
+              :class="{ active: activeDataTable?.name === table.name }"
+              @click="selectedDataTableName = table.name"
+            >
+              <span class="table-name" :title="table.name">{{ table.name }}</span>
+              <span v-if="table.skipped_reason" class="badge changed">{{ t('schemaDiff.skipped') }}</span>
+              <span v-else class="row-counts">
+                <span v-if="table.inserted_rows > 0" class="count added">+{{ table.inserted_rows }}</span>
+                <span v-if="table.updated_rows > 0" class="count changed">~{{ table.updated_rows }}</span>
+                <span v-if="table.deleted_rows > 0" class="count removed">-{{ table.deleted_rows }}</span>
+              </span>
+            </div>
+            <div v-if="filteredDataTables.length === 0" class="list-empty">{{ t('schemaDiff.noMatchingTables') }}</div>
+          </div>
+        </div>
+
+        <!-- 右侧：明细 -->
+        <div v-if="activeDataTable" class="detail-pane">
+          <div class="detail-header">
+            <h3>{{ activeDataTable.name }}</h3>
+            <div class="detail-actions">
+              <Button
+                size="xs"
+                variant="danger"
+                :icon="Zap"
+                :loading="applyingData"
+                :disabled="dataTableStatements(activeDataTable).length === 0 || applyingData || !canApply"
+                :title="!canApply ? t('schemaDiff.crossDatabaseApplyUnsupported') : ''"
+                @click="applyDataGroups([{ table: activeDataTable.name, statements: dataTableStatements(activeDataTable) }])"
+              >
+                {{ applyingData ? t('schemaDiff.applying') : t('schemaDiff.apply') }}
+              </Button>
+              <Button
+                size="xs"
+                variant="text"
+                :icon="Copy"
+                @click="copyStatements(dataTableStatements(activeDataTable), activeDataTable.name)"
+              >
+                {{ copiedKey === activeDataTable.name ? t('common.copied') : t('schemaDiff.copyTable') }}
+              </Button>
+            </div>
+          </div>
+
+          <div class="detail-body">
+            <div v-if="activeDataTable.skipped_reason" class="scope-warning">
+              <AlertTriangle :size="14" />
+              <span>{{ t('schemaDiff.dataSkippedReason', { reason: activeDataTable.skipped_reason }) }}</span>
+            </div>
+            <div v-else-if="!activeDataTable.keyed" class="scope-hint">
+              <AlertCircle :size="14" />
+              <span>{{ t('schemaDiff.noKeyedHint') }}</span>
+            </div>
+
+            <section v-if="activeDataTable.insert_statements.length > 0" class="diff-section">
+              <h4>{{ t('schemaDiff.insertPreview', { count: activeDataTable.inserted_rows }) }}</h4>
+              <pre class="statement-block" v-html="highlightStatements(previewStatements(activeDataTable.insert_statements))"></pre>
+            </section>
+
+            <section v-if="activeDataTable.update_statements.length > 0" class="diff-section">
+              <h4>{{ t('schemaDiff.updatePreview', { count: activeDataTable.updated_rows }) }}</h4>
+              <pre class="statement-block" v-html="highlightStatements(previewStatements(activeDataTable.update_statements))"></pre>
+            </section>
+
+            <section v-if="activeDataTable.delete_statements.length > 0" class="diff-section">
+              <h4>{{ t('schemaDiff.deletePreview', { count: activeDataTable.deleted_rows }) }}</h4>
+              <div class="data-risk-banner">
+                <AlertTriangle :size="14" />
+                <span>{{ t('schemaDiff.deleteWarning') }}</span>
+              </div>
+              <pre class="statement-block" v-html="highlightStatements(previewStatements(activeDataTable.delete_statements))"></pre>
+            </section>
+          </div>
+        </div>
+      </div>
+    </template>
+
     <!-- 底部 -->
     <div class="diff-footer">
-      <span v-if="diff" class="footer-hint">
-        {{ t('schemaDiff.footerBefore') }} <code>{{ diff.target_database }}</code> {{ t('schemaDiff.footerAfter') }}
+      <span v-if="resultTargetDatabase" class="footer-hint">
+        {{ t('schemaDiff.footerBefore') }} <code>{{ resultTargetDatabase }}</code> {{ t('schemaDiff.footerAfter') }}
       </span>
       <span v-else class="footer-hint"></span>
       <Button variant="ghost" @click="emit('close')">{{ t('common.close') }}</Button>
@@ -253,8 +469,10 @@ import {
   ArrowLeftRight,
   CheckCircle2,
   Copy,
+  Database,
   GitCompare,
   Play,
+  RefreshCw,
   X,
   Zap
 } from 'lucide-vue-next'
@@ -263,6 +481,10 @@ import Button from '@/components/ui/Button.vue'
 import { invoke } from '@tauri-apps/api/core'
 import {
   useDataBrowserStore,
+  type CommonTableInfo,
+  type DataApplyGroup,
+  type DataDiff,
+  type DataTableDiff,
   type DiffChange,
   type SchemaColumnDiff,
   type SchemaDiff,
@@ -328,6 +550,22 @@ const comparedEndpoint = ref<CompareEndpointSnapshot | null>(null)
 const filter = ref<DiffChange | 'all'>('all')
 const selectedTableName = ref('')
 const copiedKey = ref('')
+
+/** 对比模式：structure=表结构，data=表数据 */
+type CompareMode = 'structure' | 'data'
+const mode = ref<CompareMode>('structure')
+const includeDeletes = ref(false)
+const dataDiff = ref<DataDiff | null>(null)
+type DataFilter = 'all' | 'insert' | 'update' | 'delete' | 'skipped'
+const dataFilter = ref<DataFilter>('all')
+const selectedDataTableName = ref('')
+const applyingData = ref(false)
+
+/** 数据对比先选表：共有表清单与勾选状态 */
+const commonTables = ref<CommonTableInfo[] | null>(null)
+const selectedTables = ref<Set<string>>(new Set())
+const tableSearch = ref('')
+
 let compareSequence = 0
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -441,8 +679,21 @@ function invalidateComparison() {
   compareSequence += 1
   comparing.value = false
   diff.value = null
+  dataDiff.value = null
+  commonTables.value = null
+  selectedTables.value = new Set()
+  tableSearch.value = ''
   comparedEndpoint.value = null
   selectedTableName.value = ''
+  selectedDataTableName.value = ''
+  filter.value = 'all'
+  dataFilter.value = 'all'
+}
+
+function setMode(next: CompareMode) {
+  if (mode.value === next) return
+  invalidateComparison()
+  mode.value = next
 }
 
 function rejectStaleApply() {
@@ -576,6 +827,26 @@ watch([sourceDatabase, targetDatabase], () => {
   invalidateComparison()
 })
 
+// 勾选「生成 DELETE」后按已选表重新对比，让后端按新口径生成语句
+watch(includeDeletes, () => {
+  if (mode.value === 'data' && dataDiff.value) {
+    void executeDataCompare()
+  }
+})
+
+// 数据模式：两端选择齐备后自动加载共有表选择面板，无需再点「开始对比」
+watch([mode, sourceConnectionId, targetConnectionId, sourceDatabase, targetDatabase], () => {
+  if (mode.value === 'data') {
+    if (sourceConnectionId.value && sourceDatabase.value &&
+        targetConnectionId.value && targetDatabase.value) {
+      void prepareDataCompare()
+    } else {
+      commonTables.value = null
+      selectedTables.value = new Set()
+    }
+  }
+})
+
 watch([sourceUsesScopes, targetUsesScopes, sourceScopeKind, targetScopeKind, targetConnectionDatabase], () => {
   if (comparing.value || comparedEndpoint.value) {
     invalidateComparison()
@@ -599,6 +870,11 @@ async function runCompare(endpoint?: CompareEndpointSnapshot) {
   if (snapshot.sourceConnectionId === snapshot.targetConnectionId &&
       snapshot.sourceDatabase === snapshot.targetDatabase) {
     errorMessage.value = t('schemaDiff.sameDatabase')
+    return
+  }
+  // 数据模式：「开始对比」按钮只负责刷新共有表清单（正常由端点变化自动触发）
+  if (mode.value === 'data') {
+    await prepareDataCompare(snapshot)
     return
   }
   // PG 两侧作用域类型必须一致：整库 vs schema 无法对比（后端也会校验，这里提前给出可读提示）
@@ -628,8 +904,100 @@ async function runCompare(endpoint?: CompareEndpointSnapshot) {
     if (requestSequence !== compareSequence ||
         !isSameCompareEndpoint(snapshot, captureCompareEndpoint())) return
     diff.value = null
+    dataDiff.value = null
+    commonTables.value = null
+    selectedTables.value = new Set()
     comparedEndpoint.value = null
     selectedTableName.value = ''
+    selectedDataTableName.value = ''
+    errorMessage.value = t('schemaDiff.compareFailed', { message: String(err) })
+  } finally {
+    if (requestSequence === compareSequence) {
+      comparing.value = false
+    }
+  }
+}
+
+/** 数据模式第一步：拉取共有表清单，展示表选择面板 */
+async function prepareDataCompare(snapshot?: CompareEndpointSnapshot) {
+  const target = snapshot ?? captureCompareEndpoint()
+  if (!target.sourceConnectionId || !target.sourceDatabase ||
+      !target.targetConnectionId || !target.targetDatabase) return
+  if (target.sourceConnectionId === target.targetConnectionId &&
+      target.sourceDatabase === target.targetDatabase) {
+    errorMessage.value = t('schemaDiff.sameDatabase')
+    return
+  }
+  // 数据对比仅 MySQL：PG / SQLite 直接给出可读提示
+  if (target.sourceUsesScopes || target.targetUsesScopes) {
+    errorMessage.value = t('schemaDiff.dataMySqlOnly')
+    return
+  }
+
+  const requestSequence = ++compareSequence
+  comparing.value = true
+  errorMessage.value = ''
+  try {
+    const tables = await dataBrowser.listCommonTables(
+      target.sourceConnectionId,
+      target.sourceDatabase,
+      target.targetConnectionId,
+      target.targetDatabase
+    )
+    if (requestSequence !== compareSequence ||
+        !isSameCompareEndpoint(target, captureCompareEndpoint())) return
+    commonTables.value = tables
+    selectedTables.value = new Set()
+    tableSearch.value = ''
+    comparedEndpoint.value = target
+  } catch (err) {
+    if (requestSequence !== compareSequence ||
+        !isSameCompareEndpoint(target, captureCompareEndpoint())) return
+    commonTables.value = null
+    selectedTables.value = new Set()
+    comparedEndpoint.value = null
+    errorMessage.value = t('schemaDiff.compareFailed', { message: String(err) })
+  } finally {
+    if (requestSequence === compareSequence) {
+      comparing.value = false
+    }
+  }
+}
+
+/** 按已勾选的表执行数据对比 */
+async function executeDataCompare() {
+  const snapshot = comparedEndpoint.value ?? captureCompareEndpoint()
+  if (!snapshot.sourceConnectionId || !snapshot.sourceDatabase ||
+      !snapshot.targetConnectionId || !snapshot.targetDatabase) return
+  const selected = [...selectedTables.value]
+  if (selected.length === 0) {
+    errorMessage.value = t('schemaDiff.selectAtLeastOneTable')
+    return
+  }
+
+  const requestSequence = ++compareSequence
+  comparing.value = true
+  errorMessage.value = ''
+  try {
+    const result = await dataBrowser.compareTableData(
+      snapshot.sourceConnectionId,
+      snapshot.sourceDatabase,
+      snapshot.targetConnectionId,
+      snapshot.targetDatabase,
+      selected,
+      includeDeletes.value
+    )
+    if (requestSequence !== compareSequence ||
+        !isSameCompareEndpoint(snapshot, captureCompareEndpoint())) return
+    dataDiff.value = result
+    comparedEndpoint.value = snapshot
+    dataFilter.value = 'all'
+    selectedDataTableName.value = result.tables[0]?.name ?? ''
+  } catch (err) {
+    if (requestSequence !== compareSequence ||
+        !isSameCompareEndpoint(snapshot, captureCompareEndpoint())) return
+    dataDiff.value = null
+    selectedDataTableName.value = ''
     errorMessage.value = t('schemaDiff.compareFailed', { message: String(err) })
   } finally {
     if (requestSequence === compareSequence) {
@@ -680,7 +1048,7 @@ function highlightStatements(statements: string[]): string {
   })
   let html = escapeHtml(masked)
   html = html.replace(
-    /\b(CREATE|ALTER|DROP|TABLE|INDEX|VIEW|SCHEMA|ADD|COLUMN|CONSTRAINT|PRIMARY|KEY|UNIQUE|FOREIGN|REFERENCES|ON|DELETE|UPDATE|SET|NOT|NULL|DEFAULT|USING|COMMENT|IS|RENAME|TO|TYPE|GENERATED|ALWAYS|IDENTITY|CASCADE|RESTRICT)\b/g,
+    /\b(CREATE|ALTER|DROP|TABLE|INDEX|VIEW|SCHEMA|ADD|COLUMN|CONSTRAINT|PRIMARY|KEY|UNIQUE|FOREIGN|REFERENCES|ON|DELETE|INSERT|INTO|VALUES|UPDATE|SET|WHERE|FROM|LIMIT|NOT|NULL|DEFAULT|USING|COMMENT|IS|RENAME|TO|TYPE|GENERATED|ALWAYS|IDENTITY|CASCADE|RESTRICT)\b/g,
     '<span class="sql-keyword">$1</span>'
   )
   html = html.replace(/\uE000(\d+)\uE000/g, (_, index: string) => {
@@ -757,6 +1125,173 @@ async function applyTableDiff() {
     errorMessage.value = t('schemaDiff.applyFailed', { message: String(err) })
   } finally {
     applying.value = false
+  }
+}
+
+/* ============ 数据对比 ============ */
+
+const hasResult = computed(() =>
+  mode.value === 'structure' ? Boolean(diff.value) : Boolean(dataDiff.value)
+)
+
+/** 数据模式：已拉到共有表清单但尚未出结果时，显示表选择面板 */
+const tableSelectorVisible = computed(
+  () => mode.value === 'data' && commonTables.value !== null && !dataDiff.value
+)
+
+/** 可勾选的表：无公共列的表被跳过，不可勾选 */
+const selectableCommonTables = computed(
+  () => (commonTables.value ?? []).filter(t => !t.skipped)
+)
+
+const filteredCommonTables = computed(() => {
+  const tables = commonTables.value ?? []
+  const keyword = tableSearch.value.trim().toLowerCase()
+  if (!keyword) return tables
+  return tables.filter(t => t.name.toLowerCase().includes(keyword))
+})
+
+function toggleTableSelection(name: string, checked: boolean) {
+  const next = new Set(selectedTables.value)
+  if (checked) {
+    next.add(name)
+  } else {
+    next.delete(name)
+  }
+  selectedTables.value = next
+}
+
+function selectAllCommonTables(all: boolean) {
+  selectedTables.value = all
+    ? new Set(selectableCommonTables.value.map(t => t.name))
+    : new Set()
+}
+
+const resultTargetDatabase = computed(() =>
+  mode.value === 'structure'
+    ? diff.value?.target_database ?? ''
+    : dataDiff.value?.target_database ?? ''
+)
+
+const dataFilterTabs = computed(() => {
+  if (!dataDiff.value) return []
+  const tables = dataDiff.value.tables
+  const count = (pred: (t: DataTableDiff) => boolean) => tables.filter(pred).length
+  return [
+    { key: 'all' as const, label: t('common.all'), count: tables.length },
+    { key: 'insert' as const, label: t('schemaDiff.insertRows'), count: count(t => t.inserted_rows > 0) },
+    { key: 'update' as const, label: t('schemaDiff.updateRows'), count: count(t => t.updated_rows > 0) },
+    { key: 'delete' as const, label: t('schemaDiff.deleteRows'), count: count(t => t.deleted_rows > 0) },
+    { key: 'skipped' as const, label: t('schemaDiff.skipped'), count: count(t => Boolean(t.skipped_reason)) }
+  ]
+})
+
+const filteredDataTables = computed(() => {
+  if (!dataDiff.value) return []
+  const tables = dataDiff.value.tables
+  switch (dataFilter.value) {
+    case 'insert': return tables.filter(t => t.inserted_rows > 0)
+    case 'update': return tables.filter(t => t.updated_rows > 0)
+    case 'delete': return tables.filter(t => t.deleted_rows > 0)
+    case 'skipped': return tables.filter(t => Boolean(t.skipped_reason))
+    default: return tables
+  }
+})
+
+const activeDataTable = computed(() => {
+  const tables = filteredDataTables.value
+  return tables.find(t => t.name === selectedDataTableName.value) ?? tables[0] ?? null
+})
+
+const dataStatements = computed(() => {
+  if (!dataDiff.value) return []
+  return dataDiff.value.tables.flatMap(dataTableStatements)
+})
+
+/** 可一键应用的表语句组：跳过表不参与 */
+const dataGroups = computed<DataApplyGroup[]>(() => {
+  if (!dataDiff.value) return []
+  return dataDiff.value.tables
+    .filter(t => !t.skipped_reason)
+    .map(t => ({ table: t.name, statements: dataTableStatements(t) }))
+    .filter(group => group.statements.length > 0)
+})
+
+function dataTableStatements(table: DataTableDiff): string[] {
+  return [...table.insert_statements, ...table.update_statements, ...table.delete_statements]
+}
+
+/** 明细预览截断：避免上千行语句撑爆 DOM；复制按钮可获取全部 */
+const PREVIEW_LIMIT = 100
+function previewStatements(statements: string[]): string[] {
+  if (statements.length <= PREVIEW_LIMIT) return statements
+  return [...statements.slice(0, PREVIEW_LIMIT), `-- … +${statements.length - PREVIEW_LIMIT}`]
+}
+
+/** 应用数据差异：按表分事务，失败回滚该表并定位报错 */
+async function applyDataGroups(groups: DataApplyGroup[]) {
+  if (groups.length === 0 || applyingData.value) return
+  const endpoint = comparedEndpoint.value
+  if (!endpoint || !isSameCompareEndpoint(endpoint, captureCompareEndpoint())) {
+    rejectStaleApply()
+    return
+  }
+  const appliedCompareSequence = compareSequence
+  if (crossDatabaseApplyBlocked.value) {
+    errorMessage.value = t('schemaDiff.crossDatabaseApplyUnsupported')
+    return
+  }
+
+  // 数据应用始终确认：DML 直接改目标库数据，且删除组不可逆
+  const totalStatements = groups.reduce((sum, group) => sum + group.statements.length, 0)
+  const confirmed = await confirmDanger({
+    title: t('schemaDiff.applyDataConfirmTitle'),
+    message: t('schemaDiff.applyDataConfirm', {
+      count: totalStatements,
+      tables: groups.length,
+      database: endpoint.targetDatabase
+    }),
+    confirmText: t('schemaDiff.apply'),
+    requireAcknowledge: true
+  })
+  if (!confirmed) return
+
+  if (comparedEndpoint.value !== endpoint ||
+      !isSameCompareEndpoint(endpoint, captureCompareEndpoint())) {
+    rejectStaleApply()
+    return
+  }
+
+  applyingData.value = true
+  errorMessage.value = ''
+  successMessage.value = ''
+  try {
+    const result = await dataBrowser.applyDataDiff(
+      endpoint.targetConnectionId,
+      endpoint.targetDatabase,
+      groups
+    )
+    if (result.failed_table) {
+      errorMessage.value = t('schemaDiff.applyDataFailedAt', {
+        applied: result.applied,
+        table: result.failed_table,
+        failedAt: result.failed_at ?? 0,
+        error: result.error ?? ''
+      })
+    } else {
+      successMessage.value = t('schemaDiff.applyDataSuccess', { count: result.applied })
+      showSuccess(t('schemaDiff.applyDataSuccess', { count: result.applied }))
+      // 应用成功后按本次比较的端点与已选表刷新；若期间已有新比较，则不得覆盖新视图
+      if (comparedEndpoint.value === endpoint &&
+          compareSequence === appliedCompareSequence &&
+          isSameCompareEndpoint(endpoint, captureCompareEndpoint())) {
+        await executeDataCompare()
+      }
+    }
+  } catch (err) {
+    errorMessage.value = t('schemaDiff.applyDataFailed', { message: String(err) })
+  } finally {
+    applyingData.value = false
   }
 }
 </script>
@@ -892,6 +1427,211 @@ async function applyTableDiff() {
   border-color: var(--brand-400);
   color: var(--brand-500);
   background: var(--surface-hover);
+}
+
+/* 模式切换 */
+.mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.mode-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+}
+
+.mode-tab {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-4);
+  border: none;
+  border-radius: calc(var(--radius-md) - 2px);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: var(--transition-all);
+}
+
+.mode-tab:hover {
+  color: var(--text-primary);
+}
+
+.mode-tab.active {
+  background: var(--surface-default);
+  color: var(--brand-500);
+  font-weight: var(--font-medium);
+}
+
+.delete-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.delete-toggle input {
+  accent-color: var(--error-500);
+}
+
+.row-counts {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.row-counts .count.added {
+  color: var(--success-500);
+}
+
+.row-counts .count.changed {
+  color: var(--warning-500, #f59e0b);
+}
+
+.row-counts .count.removed {
+  color: var(--error-500);
+}
+
+/* 表选择面板 */
+.table-selector {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  margin: var(--space-4) var(--space-5);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-default);
+}
+
+.selector-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.selector-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.selector-title h3 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: var(--font-semibold);
+  white-space: nowrap;
+}
+
+.selector-hint {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.selector-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.selector-search {
+  width: 180px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-default);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.selector-search:focus {
+  outline: none;
+  border-color: var(--brand-400);
+}
+
+.selector-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-4);
+}
+
+.selector-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-1) 0;
+  font-size: var(--text-sm);
+  cursor: pointer;
+  user-select: none;
+}
+
+.selector-item.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.selector-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.selector-rows {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.selector-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+/* 数据模式的「刷新表清单」：固定浅色实底 + 深色文字，暗色主题下也能从面板中凸显出来 */
+.refresh-btn {
+  background: #F0F2F5;
+  color: #202227;
+}
+
+.refresh-btn:hover:not(:disabled) {
+  background: #E5E8EE;
+  color: #202227;
 }
 
 /* 错误提示 */

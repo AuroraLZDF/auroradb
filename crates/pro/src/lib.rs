@@ -4,6 +4,7 @@
 //! 实例监控、备份还原、ER 图、全局搜索与执行计划分析。
 
 pub mod backup;
+pub mod data_diff;
 pub mod er_diagram;
 pub mod explain;
 pub mod global_search;
