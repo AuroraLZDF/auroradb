@@ -2282,7 +2282,8 @@ body {
 
 /* 更新弹窗：宽于默认弹窗以容纳 release notes，内部滚动 */
 .modal-content.modal-update {
-  max-width: 620px;
+  /* 与内部 .update-dialog 的设计宽度对齐，避免容器比内容宽导致右侧留白 */
+  max-width: 560px;
   width: 92%;
   overflow: hidden;
 }

@@ -125,7 +125,8 @@ onMounted(async () => {
 .update-dialog {
   display: flex;
   flex-direction: column;
-  width: min(560px, 86vw);
+  /* 宽度交给外层 .modal-content 控制（max-width 560px），内容始终撑满不留白 */
+  width: 100%;
 }
 
 .dialog-header {
