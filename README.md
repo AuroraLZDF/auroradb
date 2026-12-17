@@ -6,8 +6,6 @@
 
 面向 MySQL 与 PostgreSQL 的桌面数据库客户端，基于 Tauri 2 + Vue 3 + Rust 构建，提供连接管理、SQL 编辑、表设计、数据编辑与导入导出，并支持应用内自动更新。
 
-全部功能永久免费，无激活码、无广告、无联网校验；源码以 [AGPL-3.0](LICENSE) 全量开源。
-
 ## 下载安装
 
 安装包发布在[发行版页面](https://github.com/AuroraLZDF/auroradb/releases/latest)，当前版本 v3.2.0。
