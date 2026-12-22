@@ -281,10 +281,17 @@ pub enum FilterOperator {
 }
 
 /// 排序方向
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum SortDirection {
     Asc,
     Desc,
+}
+
+/// 单列排序规则：列名 + 方向
+#[derive(Debug, Clone, Deserialize)]
+pub struct SortSpec {
+    pub column: String,
+    pub direction: SortDirection,
 }
 
 /// 数据查询请求
@@ -303,6 +310,9 @@ pub struct DataQueryRequest {
     pub filter_logic: Option<String>,
     /// 关键字搜索：在所有可比较列上做 LIKE '%keyword%' 的包含匹配
     pub search: Option<String>,
+    /// 多列排序：按前端点击顺序生效，非空时优先于 `sort_column`
+    #[serde(default)]
+    pub sorts: Option<Vec<SortSpec>>,
     pub sort_column: Option<String>,
     pub sort_direction: Option<SortDirection>,
     pub page: usize,
@@ -313,6 +323,25 @@ pub struct DataQueryRequest {
     /// 仅对「单列主键 + 未指定排序」生效，其它情况由前端退回 OFFSET 翻页。
     #[serde(default)]
     pub after: Option<serde_json::Value>,
+}
+
+impl DataQueryRequest {
+    /// 归一化后的排序规则：`sorts` 非空时优先；否则兼容回退旧的单列 `sort_column`/`sort_direction`。
+    /// 返回空表示未排序。
+    pub fn sort_specs(&self) -> Vec<SortSpec> {
+        if let Some(sorts) = &self.sorts {
+            return sorts.clone();
+        }
+        match (&self.sort_column, self.sort_direction) {
+            (Some(col), _) if !col.trim().is_empty() => {
+                vec![SortSpec {
+                    column: col.clone(),
+                    direction: self.sort_direction.unwrap_or(SortDirection::Asc),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// 数据查询响应

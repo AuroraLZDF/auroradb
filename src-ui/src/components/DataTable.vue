@@ -121,15 +121,15 @@
         </div>
       </div>
       <div class="toolbar-right">
-        <!-- 排序指示：横向滚动表头出视野后仍能看到当前排序（点击清除） -->
+        <!-- 排序指示（全局重置排序入口）：横向滚动表头出视野后仍能看到当前排序，点击一键重置所有排序 -->
         <button
-          v-if="sortColumn"
+          v-if="isSortActive(sortRules)"
           class="sort-chip"
-          :title="t('dataTable.sortChipHint', { column: sortColumn, direction: sortDirection === 'Asc' ? t('dataTable.sortAsc') : t('dataTable.sortDesc') })"
+          :title="t('dataTable.sortChipHint', { rules: sortSummary })"
           @click="clearSort"
         >
           <ArrowUpDown :size="12" />
-          {{ sortColumn }}{{ sortDirection === 'Asc' ? ' ↑' : ' ↓' }}
+          {{ sortSummary }}
           <X :size="10" class="chip-clear" />
         </button>
         <button
@@ -250,7 +250,7 @@
               v-for="(col, index) in currentTableData.columns"
               :key="col.name"
               :class="[
-                { sorted: sortColumn === col.name },
+                { sorted: sortRuleForColumn(col.name) !== undefined },
                 isColumnFrozen(index) ? 'frozen-col' : ''
               ]"
               :style="{
@@ -263,11 +263,26 @@
                 <span class="col-name" :title="col.name">{{ col.name }}</span>
                 <span class="data-type">{{ col.data_type }}</span>
                 <span class="sort-indicator">
-                  <component
-                    v-if="sortColumn === col.name"
-                    :is="sortDirection === 'Asc' ? ChevronUp : ChevronDown"
-                    :size="12"
-                  />
+                  <template v-if="sortRuleForColumn(col.name)">
+                    <!-- 多列排序时显示优先级序号（1 起始） -->
+                    <span
+                      v-if="sortRules.length > 1"
+                      class="sort-order-badge"
+                    >{{ sortRuleForColumn(col.name)!.index + 1 }}</span>
+                    <component
+                      :is="sortRuleForColumn(col.name)!.rule.direction === 'Asc' ? ChevronUp : ChevronDown"
+                      :size="12"
+                    />
+                    <!-- 取消排序入口：仅当前列已排序时显示 -->
+                    <button
+                      class="sort-cancel-btn"
+                      :aria-label="t('dataTable.sortCancel')"
+                      :title="t('dataTable.sortCancel')"
+                      @click.stop="removeSort(col.name)"
+                    >
+                      <X :size="10" />
+                    </button>
+                  </template>
                 </span>
                 <button
                   class="th-filter-btn"
@@ -647,6 +662,14 @@ import {
   summarizeApplyResult
 } from '@/utils/tableChanges'
 import { quoteIdentifier, quoteQualifiedIdentifier } from '@/utils/sql'
+import {
+  CLEARED_SORT_STATE,
+  isSortActive,
+  nextSortState,
+  removeSortRule,
+  sortRuleFor,
+  type SortRule
+} from '@/utils/tableSort'
 import { capabilitiesOf, normalizeDriver, type DriverKind } from '@/utils/driver'
 import { t } from '@/i18n'
 import CellViewer from '@/components/CellViewer.vue'
@@ -717,8 +740,7 @@ interface TableSessionSnapshot {
   columns: unknown[]
   searchText: string
   activeSearch: string
-  sortColumn: string
-  sortDirection: 'Asc' | 'Desc'
+  sortRules: SortRule[]
   activeFilters: Array<{ column: string; operator: string; value: string }>
   activeFilterLogic: 'AND' | 'OR'
   page: number
@@ -786,8 +808,7 @@ function snapshotCurrentSession(tab: TableTab | null = currentTab.value) {
     columns: tableColumns.value[tab.id] ?? [],
     searchText: searchText.value,
     activeSearch: activeSearch.value,
-    sortColumn: sortColumn.value,
-    sortDirection: sortDirection.value,
+    sortRules: [...sortRules.value],
     activeFilters: activeFilters.value.map(filter => ({ ...filter })),
     activeFilterLogic: activeFilterLogic.value,
     page: browserStore.page,
@@ -813,8 +834,7 @@ function restoreSession(tab: TableTab): boolean {
   tableColumns.value[tab.id] = snapshot.columns as TableColumnMeta[]
   searchText.value = snapshot.searchText
   activeSearch.value = snapshot.activeSearch
-  sortColumn.value = snapshot.sortColumn
-  sortDirection.value = snapshot.sortDirection
+  sortRules.value = [...snapshot.sortRules]
   activeFilters.value = snapshot.activeFilters.map(filter => ({ ...filter })) as typeof activeFilters.value
   activeFilterLogic.value = snapshot.activeFilterLogic
   browserStore.setPage(snapshot.page)
@@ -852,11 +872,22 @@ onUnmounted(() => {
 })
 const loadError = ref('')
 
-// 分页和排序
+// 分页和排序（多列：规则按点击顺序生效，后者为次级排序）
 const page = computed(() => browserStore.page)
 const pageSize = computed(() => browserStore.pageSize)
-const sortColumn = ref('')
-const sortDirection = ref<'Asc' | 'Desc'>('Asc')
+const sortRules = ref<SortRule[]>([])
+
+/** 列当前的排序规则（含优先级序号），未排序返回 undefined */
+function sortRuleForColumn(column: string) {
+  return sortRuleFor(sortRules.value, column)
+}
+
+/** 工具栏排序指示：全部规则合并展示，如「grp ↑, id ↓」 */
+const sortSummary = computed(() =>
+  sortRules.value
+    .map(rule => `${rule.column}${rule.direction === 'Asc' ? ' ↑' : ' ↓'}`)
+    .join(', ')
+)
 
 // 列宽管理
 const defaultColumnWidth = 150
@@ -1508,8 +1539,7 @@ async function activateTab(tab: TableTab, sessionAlreadyRestored = false) {
     activeSearch.value = ''
     flushSearch()
     resetFilters()
-    sortColumn.value = ''
-    sortDirection.value = 'Asc'
+    sortRules.value = []
     showColumnSelector.value = false
     cursorMode.value = false
     browserStore.setPage(1)
@@ -1693,8 +1723,10 @@ async function loadData() {
     const result = await browserStore.loadTableData(tab.connectionId, tab.database, tab.tableName, {
       page: page.value,
       pageSize: pageSize.value,
-      sortColumn: sortColumn.value || undefined,
-      sortDirection: sortDirection.value?.toLowerCase() as 'asc' | 'desc' | undefined,
+      sorts: sortRules.value.map(rule => ({
+        column: rule.column,
+        direction: rule.direction.toLowerCase() as 'asc' | 'desc',
+      })),
       search: activeSearch.value || undefined,
       filters: toFilterConditions(activeFilters.value),
       filterLogic: activeFilterLogic.value === 'OR' ? 'or' : 'and',
@@ -1723,8 +1755,10 @@ async function loadMore() {
     const previousCount = rowIds.value.length
     const data = await browserStore.loadMoreTableData(tab.connectionId, tab.database, tab.tableName, {
       pageSize: pageSize.value,
-      sortColumn: sortColumn.value || undefined,
-      sortDirection: sortDirection.value?.toLowerCase() as 'asc' | 'desc' | undefined,
+      sorts: sortRules.value.map(rule => ({
+        column: rule.column,
+        direction: rule.direction.toLowerCase() as 'asc' | 'desc',
+      })),
       search: activeSearch.value || undefined,
       filters: toFilterConditions(activeFilters.value),
       filterLogic: activeFilterLogic.value === 'OR' ? 'or' : 'and',
@@ -1785,28 +1819,32 @@ watch(debouncedSearchText, async (value) => {
   await loadData()
 })
 
-// 排序：首次点击降序、再次点击切换升/降。
-// 首次点击用降序是因为表格默认按主键升序展示，升序结果与默认视图一致，看起来像「点了没反应」；
-// 同时回到第一页并滚回顶部，避免停在第 N 页看排序结果误判为失效。
+// 排序：每列按 无排序 → 升序 → 降序 → 无排序 循环流转，多列规则并存（状态机见 utils/tableSort.ts）。
+// 回到第一页并滚回顶部，避免停在第 N 页看排序结果误判为失效。
 async function sort(column: string) {
   if (!ensureCanNavigate()) return
-  if (sortColumn.value === column) {
-    sortDirection.value = sortDirection.value === 'Asc' ? 'Desc' : 'Asc'
-  } else {
-    sortColumn.value = column
-    sortDirection.value = 'Desc'
-  }
+  sortRules.value = nextSortState(sortRules.value, column)
   browserStore.setPage(1)
   await loadData()
   scrollTableToTop()
 }
 
-// 清除排序：恢复默认（主键）顺序
-async function clearSort() {
-  if (!sortColumn.value) return
+// 取消单列排序：仅移除该列规则，其余列保持不变（表头取消按钮入口）
+async function removeSort(column: string) {
+  if (sortRuleFor(sortRules.value, column) === undefined) return
   if (!ensureCanNavigate()) return
-  sortColumn.value = ''
-  sortDirection.value = 'Asc'
+  sortRules.value = removeSortRule(sortRules.value, column)
+  browserStore.setPage(1)
+  await loadData()
+  scrollTableToTop()
+}
+
+// 重置所有排序：清空全部规则并恢复默认（主键）顺序；
+// 表头取消按钮、工具栏排序指示条均可见时优先用单列/全量入口，数据同步刷新
+async function clearSort() {
+  if (!isSortActive(sortRules.value)) return
+  if (!ensureCanNavigate()) return
+  sortRules.value = [...CLEARED_SORT_STATE]
   browserStore.setPage(1)
   await loadData()
   scrollTableToTop()
@@ -3364,7 +3402,48 @@ tbody td.modified.frozen-col {
   display: flex;
   align-items: center;
   color: var(--brand-500);
+  /* 指示区整体不拦截表头点击；取消按钮单独恢复交互 */
   pointer-events: none;
+}
+
+/* 多列排序优先级序号徽标 */
+.sort-order-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 13px;
+  height: 13px;
+  margin-right: 1px;
+  padding: 0 2px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-500);
+  color: var(--text-inverse);
+  font-size: 10px;
+  line-height: 13px;
+  font-weight: var(--font-semibold);
+}
+
+/* 表头内取消排序按钮：悬浮才显形，避免视觉噪音 */
+.sort-cancel-btn {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 1px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: var(--transition-colors);
+}
+
+.sort-cancel-btn:hover {
+  color: var(--error-500);
+  background: var(--surface-subtle);
 }
 
 /* 列宽拖拽手柄 (Professional Hard-edged — 与外部 resizer 风格统一) */

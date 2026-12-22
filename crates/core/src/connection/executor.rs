@@ -2387,9 +2387,9 @@ impl ConnectionManager {
         validate_pagination(request.page, request.page_size)
             .map_err(|e| anyhow!("分页参数验证失败: {}", e))?;
 
-        // 验证排序列
-        if let Some(ref col) = request.sort_column {
-            validate_identifier(col).map_err(|e| anyhow!("排序列验证失败: {}", e))?;
+        // 验证排序列（多列排序优先，兼容旧的单列字段）
+        for spec in request.sort_specs() {
+            validate_identifier(&spec.column).map_err(|e| anyhow!("排序列验证失败: {}", e))?;
         }
 
         // 验证过滤条件
@@ -2574,8 +2574,9 @@ impl ConnectionManager {
 
         // 游标翻页能力：单列主键 + 未指定排序 + 主键类型可比较。
         // 主键是二进制/空间类型时无法安全回传比较，退回 OFFSET 翻页。
+        let sorts = request.sort_specs();
         let cursor_column = keyset_column(
-            request.sort_column.as_deref(),
+            !sorts.is_empty(),
             &pk_columns,
             pk_columns
                 .first()
@@ -2604,22 +2605,11 @@ impl ConnectionManager {
             sql.push_str(&format!(" ORDER BY `{}` ASC", pk));
         }
 
-        // ORDER BY - 只在排序列有效时添加
+        // ORDER BY - 只在排序规则有效时添加（支持多列，按前端点击顺序生效）
         if cursor_column.is_none() {
-            if let Some(col) = &request.sort_column {
-                // 验证排序列是否存在（非空且不是纯空格）
-                if !col.trim().is_empty() {
-                    let direction = request.sort_direction.unwrap_or(SortDirection::Asc);
-                    sql.push_str(&format!(
-                        " ORDER BY `{}` {}",
-                        col,
-                        match direction {
-                            SortDirection::Asc => "ASC",
-                            SortDirection::Desc => "DESC",
-                        }
-                    ));
-                }
-            }
+            sql.push_str(&build_order_by(&sorts, |col| {
+                validate_identifier(col).map(|_| format!("`{}`", col))
+            })?);
         }
 
         // LIMIT：游标翻页不带 OFFSET，页间靠主键游标衔接
@@ -2838,8 +2828,9 @@ impl ConnectionManager {
         }
 
         // 游标翻页能力：单列主键 + 未指定排序 + 主键声明类型非 BLOB。
+        let sorts = request.sort_specs();
         let cursor_column = keyset_column(
-            request.sort_column.as_deref(),
+            !sorts.is_empty(),
             &pk_columns,
             pk_columns
                 .first()
@@ -2869,20 +2860,9 @@ impl ConnectionManager {
             sql.push_str(&format!(" ORDER BY {} ASC", quote_pg_identifier(pk)?));
         }
 
+        // ORDER BY - 只在排序规则有效时添加（支持多列，按前端点击顺序生效）
         if cursor_column.is_none() {
-            if let Some(col) = &request.sort_column {
-                if !col.trim().is_empty() {
-                    let direction = request.sort_direction.unwrap_or(SortDirection::Asc);
-                    sql.push_str(&format!(
-                        " ORDER BY {} {}",
-                        quote_pg_identifier(col)?,
-                        match direction {
-                            SortDirection::Asc => "ASC",
-                            SortDirection::Desc => "DESC",
-                        }
-                    ));
-                }
-            }
+            sql.push_str(&build_order_by(&sorts, quote_pg_identifier)?);
         }
 
         sql.push_str(&limit_clause(use_cursor, request.page, request.page_size));
@@ -3114,8 +3094,9 @@ impl ConnectionManager {
         }
 
         // 游标翻页能力：单列主键 + 未指定排序 + 主键类型可比较（bytea 等无法安全回传比较）。
+        let sorts = request.sort_specs();
         let cursor_column = keyset_column(
-            request.sort_column.as_deref(),
+            !sorts.is_empty(),
             &pk_columns,
             pk_columns
                 .first()
@@ -3144,20 +3125,9 @@ impl ConnectionManager {
             sql.push_str(&format!(" ORDER BY {} ASC", quote_pg_identifier(pk)?));
         }
 
+        // ORDER BY - 只在排序规则有效时添加（支持多列，按前端点击顺序生效）
         if cursor_column.is_none() {
-            if let Some(col) = &request.sort_column {
-                if !col.trim().is_empty() {
-                    let direction = request.sort_direction.unwrap_or(SortDirection::Asc);
-                    sql.push_str(&format!(
-                        " ORDER BY {} {}",
-                        quote_pg_identifier(col)?,
-                        match direction {
-                            SortDirection::Asc => "ASC",
-                            SortDirection::Desc => "DESC",
-                        }
-                    ));
-                }
-            }
+            sql.push_str(&build_order_by(&sorts, quote_pg_identifier)?);
         }
 
         sql.push_str(&limit_clause(use_cursor, request.page, request.page_size));
@@ -4798,17 +4768,37 @@ fn is_orderable_pg_type(udt_name: &str) -> bool {
 /// keyset 翻页可用性判定：未指定排序 + 单列主键 + 主键类型可安全比较。
 ///
 /// 返回用于游标比较的列名；不可用时返回 None，调用方退回 OFFSET 翻页。
-fn keyset_column(
-    sort_column: Option<&str>,
-    pk_columns: &[String],
-    pk_comparable: bool,
-) -> Option<String> {
-    let no_sort = sort_column.map_or(true, |col| col.trim().is_empty());
-    if no_sort && pk_comparable && pk_columns.len() == 1 {
+fn keyset_column(has_sort: bool, pk_columns: &[String], pk_comparable: bool) -> Option<String> {
+    if !has_sort && pk_comparable && pk_columns.len() == 1 {
         Some(pk_columns[0].clone())
     } else {
         None
     }
+}
+
+/// 构建多列 ORDER BY 子句：`ORDER BY c1 ASC, c2 DESC`；无排序规则时返回空串。
+/// 列名的引用方式（反引号/双引号）由调用方通过 quote_col 提供。
+fn build_order_by(
+    sorts: &[SortSpec],
+    quote_col: impl Fn(&str) -> Result<String>,
+) -> Result<String> {
+    if sorts.is_empty() {
+        return Ok(String::new());
+    }
+    let parts: Result<Vec<String>> = sorts
+        .iter()
+        .map(|spec| {
+            Ok(format!(
+                "{} {}",
+                quote_col(&spec.column)?,
+                match spec.direction {
+                    SortDirection::Asc => "ASC",
+                    SortDirection::Desc => "DESC",
+                }
+            ))
+        })
+        .collect();
+    Ok(format!(" ORDER BY {}", parts?.join(", ")))
 }
 
 /// keyset 的续页条件：`<pk> > <上一批最后一行主键值>`。
@@ -5715,18 +5705,62 @@ mod tests {
     #[test]
     fn keyset_column_requires_single_comparable_pk_without_sort() {
         let pk = vec!["id".to_string()];
-        assert_eq!(keyset_column(None, &pk, true).as_deref(), Some("id"));
-        assert_eq!(keyset_column(Some(""), &pk, true).as_deref(), Some("id"));
-        assert_eq!(keyset_column(Some("   "), &pk, true).as_deref(), Some("id"));
+        assert_eq!(keyset_column(false, &pk, true).as_deref(), Some("id"));
 
         // 指定排序 / 复合主键 / 不可比较类型都不走游标
-        assert_eq!(keyset_column(Some("name"), &pk, true), None);
+        assert_eq!(keyset_column(true, &pk, true), None);
         assert_eq!(
-            keyset_column(None, &["a".to_string(), "b".to_string()], true),
+            keyset_column(false, &["a".to_string(), "b".to_string()], true),
             None
         );
-        assert_eq!(keyset_column(None, &pk, false), None);
-        assert_eq!(keyset_column(None, &[], true), None);
+        assert_eq!(keyset_column(false, &pk, false), None);
+        assert_eq!(keyset_column(false, &[], true), None);
+    }
+
+    /// 多列 ORDER BY：按规则顺序拼接，方向逐条生效；无规则时为空。
+    #[test]
+    fn build_order_by_joins_rules_in_order() {
+        let sorts = vec![
+            SortSpec { column: "grp".to_string(), direction: SortDirection::Asc },
+            SortSpec { column: "id".to_string(), direction: SortDirection::Desc },
+        ];
+        let clause = build_order_by(&sorts, |col| Ok(format!("`{col}`"))).expect("mysql order by");
+        assert_eq!(clause, " ORDER BY `grp` ASC, `id` DESC");
+
+        let pg_clause =
+            build_order_by(&sorts, |col| Ok(format!("\"{col}\""))).expect("pg order by");
+        assert_eq!(pg_clause, " ORDER BY \"grp\" ASC, \"id\" DESC");
+
+        let empty = build_order_by(&[], |col| Ok(format!("`{col}`"))).expect("empty order by");
+        assert_eq!(empty, "");
+    }
+
+    /// sort_specs 归一化：多列优先，旧单列字段回退，且兼容空串/未指定方向。
+    #[test]
+    fn sort_specs_normalizes_legacy_single_column() {
+        let mut req = paging_request("c", "d", "t");
+        req.sorts = Some(vec![SortSpec {
+            column: "grp".to_string(),
+            direction: SortDirection::Desc,
+        }]);
+        req.sort_column = Some("legacy".to_string());
+        req.sort_direction = Some(SortDirection::Asc);
+        let specs = req.sort_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].column, "grp");
+        assert_eq!(specs[0].direction, SortDirection::Desc);
+
+        // 无 sorts 时回退旧单列字段
+        req.sorts = None;
+        let specs = req.sort_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].column, "legacy");
+        assert_eq!(specs[0].direction, SortDirection::Asc);
+
+        // 旧字段为空白串时视为未排序；未指定方向回退升序
+        req.sort_column = Some("   ".to_string());
+        req.sort_direction = None;
+        assert!(req.sort_specs().is_empty());
     }
 
     /// 续页条件是严格大于，且按驱动各自的字面量转义规则拼接。
@@ -5987,6 +6021,7 @@ mod tests {
             filters: None,
             filter_logic: None,
             search: None,
+            sorts: None,
             sort_column: None,
             sort_direction: None,
             page: 2,
@@ -6222,6 +6257,7 @@ mod tests {
             filters: None,
             filter_logic: None,
             search: None,
+            sorts: None,
             sort_column: None,
             sort_direction: None,
             page: 1,
@@ -6835,6 +6871,7 @@ mod tests {
                     filters: None,
                     filter_logic: None,
                     search: None,
+                    sorts: None,
                     sort_column: None,
                     sort_direction: None,
                     page: 1,
@@ -6862,6 +6899,7 @@ mod tests {
                     filters: None,
                     filter_logic: None,
                     search: Some("beta".to_string()),
+                    sorts: None,
                     sort_column: None,
                     sort_direction: None,
                     page: 1,

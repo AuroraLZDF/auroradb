@@ -20,6 +20,17 @@ export interface DataFilterCondition {
   value: unknown
 }
 
+/** 排序方向转首字母大写以匹配后端枚举；空列表返回 undefined 让后端忽略该字段 */
+function normalizeSorts(
+  sorts?: Array<{ column: string; direction: 'asc' | 'desc' }>
+): Array<{ column: string; direction: string }> | undefined {
+  if (!sorts || sorts.length === 0) return undefined
+  return sorts.map(sort => ({
+    column: sort.column,
+    direction: sort.direction.charAt(0).toUpperCase() + sort.direction.slice(1),
+  }))
+}
+
 export interface DatabaseObject {
   id: string
   name: string
@@ -445,8 +456,8 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     options: {
       page?: number
       pageSize?: number
-      sortColumn?: string
-      sortDirection?: 'asc' | 'desc'
+      /** 多列排序：按前端点击顺序生效 */
+      sorts?: Array<{ column: string; direction: 'asc' | 'desc' }>
       /** 关键字：后端在所有可比较列上做 LIKE '%keyword%' 匹配 */
       search?: string
       /** 多条件过滤（列/运算符/值），由后端拼接 WHERE */
@@ -468,11 +479,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     currentTable.value = table
 
     try {
-      // 转换排序方向为首字母大写，以匹配后端枚举
-      const sortDirection = options.sortDirection
-        ? options.sortDirection.charAt(0).toUpperCase() + options.sortDirection.slice(1)
-        : undefined
-
       const result = await tauriInvoke<DataQueryResponse>('query_table_data', {
         request: {
           connection_id: connectionId,
@@ -481,8 +487,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
           columns: options.columns && options.columns.length > 0 ? options.columns : undefined,
           page: options.page || page.value,
           page_size: options.pageSize || pageSize.value,
-          sort_column: options.sortColumn,
-          sort_direction: sortDirection,
+          sorts: normalizeSorts(options.sorts),
           search: options.search || undefined,
           filters: options.filters && options.filters.length > 0 ? options.filters : undefined,
           filter_logic: options.filterLogic,
@@ -515,8 +520,8 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     table: string,
     options: {
       pageSize?: number
-      sortColumn?: string
-      sortDirection?: 'asc' | 'desc'
+      /** 多列排序：按前端点击顺序生效 */
+      sorts?: Array<{ column: string; direction: 'asc' | 'desc' }>
       search?: string
       filters?: DataFilterCondition[]
       filterLogic?: 'and' | 'or'
@@ -533,10 +538,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     const seq = ++tableLoadSeq
     loadingMore.value = true
     try {
-      const sortDirection = options.sortDirection
-        ? options.sortDirection.charAt(0).toUpperCase() + options.sortDirection.slice(1)
-        : undefined
-
       const result = await tauriInvoke<DataQueryResponse>('query_table_data', {
         request: {
           connection_id: connectionId,
@@ -545,8 +546,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
           columns: options.columns && options.columns.length > 0 ? options.columns : undefined,
           page: 1,
           page_size: options.pageSize || pageSize.value,
-          sort_column: options.sortColumn,
-          sort_direction: sortDirection,
+          sorts: normalizeSorts(options.sorts),
           search: options.search || undefined,
           filters: options.filters && options.filters.length > 0 ? options.filters : undefined,
           filter_logic: options.filterLogic,
