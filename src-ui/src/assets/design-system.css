@@ -253,6 +253,8 @@
   --code-string: #A31515;
   --code-number: #098658;
   --code-comment: #008000;
+  --code-field: #001080;
+  --code-type: #267F99;
 
   /* Status */
   --status-online: var(--success-500);
@@ -317,6 +319,8 @@
   --code-string: #CE9178;
   --code-number: #B5CEA8;
   --code-comment: #6A9955;
+  --code-field: #9CDCFE;
+  --code-type: #4EC9B0;
 
   /* Status */
   --status-online: var(--success-400);
@@ -391,6 +395,8 @@
     --code-string: #CE9178;
     --code-number: #B5CEA8;
     --code-comment: #6A9955;
+    --code-field: #9CDCFE;
+    --code-type: #4EC9B0;
 
     /* Status */
     --status-online: var(--success-400);

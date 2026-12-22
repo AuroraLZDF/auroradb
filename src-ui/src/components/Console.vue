@@ -26,7 +26,7 @@
         <div v-else-if="entry.type === 'table'" class="entry-table">
           <!-- 特殊处理 SHOW CREATE TABLE - 格式化显示 -->
           <div v-if="isShowCreateTable(entry)" class="create-table-output">
-            <pre class="formatted-sql">{{ formatCreateTable(entry) }}</pre>
+            <pre class="formatted-sql" v-html="formatCreateTable(entry)"></pre>
           </div>
           <div v-else class="ascii-table">
             <!-- 表头上边框 -->
@@ -103,6 +103,7 @@ import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { useQueryLibraryStore } from '@/stores/queryLibrary'
 import { useSqlCompletion, invalidateSchemaCache } from '@/composables/useSqlCompletion'
 import { findDangerousStatements, formatSql } from '@/utils/sql'
+import { renderCreateTableHtml } from '@/utils/createTableFormat'
 import { capabilitiesOf, normalizeDriver, type DriverKind } from '@/utils/driver'
 import { globalToast } from '@/composables/useToast'
 import { confirmDanger } from '@/composables/useConfirm'
@@ -170,43 +171,21 @@ function isShowCreateTable(entry: TableEntry): boolean {
   return entry.command.toLowerCase().includes('show create table')
 }
 
-// 格式化 CREATE TABLE 语句，按字段分行显示
+// 格式化 SHOW CREATE TABLE 结果：字段逐行展示并做语法/字段高亮
 function formatCreateTable(entry: TableEntry): string {
   if (entry.rows.length === 0) return ''
-  
+
   // 找到 Create Table 列的索引
-  const createTableColIndex = entry.columns.findIndex(col => 
+  const createTableColIndex = entry.columns.findIndex(col =>
     col.name.toLowerCase() === 'create table'
   )
-  
+
   if (createTableColIndex === -1) return ''
-  
-  const result: string[] = []
-  
-  for (const row of entry.rows) {
-    const cell = row[createTableColIndex]
-    const sql = formatCell(cell)
-    
-    // 格式化 SQL：在关键位置添加换行
-    const formatted = sql
-      // 1. CREATE TABLE 表名后换行并添加 (
-      .replace(/CREATE TABLE `([^`]+)`\s*\(/i, 'CREATE TABLE `$1` (\n  ')
-      // 2. 字段定义之间的逗号后换行（匹配 `字段名` 类型...）
-      // 使用非贪婪匹配，避免跨越多行
-      .replace(/,\s*(`[\w_]+`\s+(?:int|tinyint|smallint|bigint|varchar|char|text|datetime|timestamp|date|time|decimal|float|double|json|binary|varbinary|blob|mediumtext|longtext|enum|set)(?:\([^)]*\))?(?:\s+unsigned)?(?:\s+NOT\s+NULL|\s+NULL)?(?:\s+DEFAULT\s+[^,]+)?(?:\s+AUTO_INCREMENT)?(?:\s+COMMENT\s+'[^']*')?)/gi, ',\n  $1')
-      // 3. 在索引定义前换行（单换行）- 索引定义保持在一行
-      .replace(/,\s*(PRIMARY\s+KEY\s+\([^)]+\)|UNIQUE\s+KEY\s+`[^`]+`\s+\([^)]+\)|KEY\s+`[^`]+`\s+\([^)]+\))/gi, ',\n  $1')
-      // 4. 在最后一个右括号前换行（表定义结束）
-      .replace(/\s*\)\s*ENGINE=/i, '\n)\nENGINE=')
-      // 5. 表选项换行
-      .replace(/\s+(COLLATE=)/i, '\nCOLLATE=')
-      .replace(/\s+(DEFAULT\s+CHARSET=)/i, '\nDEFAULT CHARSET=')
-      .replace(/\s+(AUTO_INCREMENT=)/i, '\nAUTO_INCREMENT=')
-    
-    result.push(formatted)
-  }
-  
-  return result.join('\n\n')
+
+  return entry.rows
+    .map(row => renderCreateTableHtml(formatCell(row[createTableColIndex])))
+    .filter(Boolean)
+    .join('\n\n')
 }
 
 const connectionStore = useConnectionStore()
@@ -906,10 +885,11 @@ onMounted(() => {
 /* SHOW CREATE TABLE 格式化输出 */
 .create-table-output {
   margin: var(--space-2) 0;
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-3) var(--space-4);
   background: var(--raised);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
+  overflow-x: auto;
 }
 
 .formatted-sql {
@@ -918,9 +898,44 @@ onMounted(() => {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  line-height: 1.5;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-wrap: break-word;
+}
+
+/* DDL 语法高亮（主题感知 token） */
+.formatted-sql :deep(.sql-keyword) {
+  color: var(--code-keyword);
+  font-weight: 600;
+}
+
+.formatted-sql :deep(.sql-type) {
+  color: var(--code-type);
+}
+
+.formatted-sql :deep(.sql-field) {
+  color: var(--code-field);
+}
+
+.formatted-sql :deep(.sql-field-name) {
+  font-weight: 600;
+}
+
+.formatted-sql :deep(.sql-string) {
+  color: var(--code-string);
+}
+
+.formatted-sql :deep(.sql-number) {
+  color: var(--code-number);
+}
+
+.formatted-sql :deep(.sql-comment) {
+  color: var(--code-comment);
+  font-style: italic;
+}
+
+.formatted-sql :deep(.sql-punctuation) {
+  color: var(--text-tertiary);
 }
 
 .ascii-border {
