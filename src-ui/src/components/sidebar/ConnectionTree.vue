@@ -1,5 +1,5 @@
 <template>
-  <div class="tree-section" role="tree" :aria-label="t('tree.myConnections')">
+  <div ref="treeSectionRef" class="tree-section" role="tree" :aria-label="t('tree.myConnections')" @keydown="handleTreeKeydown">
     <div class="section-header">
       <h3>{{ t('tree.myConnections') }}</h3>
       <div class="filter-wrap">
@@ -34,6 +34,8 @@
           class="connection-item saved"
           role="treeitem"
           tabindex="0"
+          data-conn-kind="saved"
+          :data-conn-id="item.saved!.id"
           :aria-selected="false"
           :aria-label="`${item.name} ${item.host}:${item.port}`"
           :style="colorStyleOf(item)"
@@ -76,6 +78,8 @@
             class="connection-item"
             role="treeitem"
             tabindex="0"
+            data-conn-kind="active"
+            :data-conn-id="item.active!.id"
             :aria-selected="currentConnection?.id === item.active!.id"
             :aria-expanded="expandedConnections.has(item.active!.id)"
             :aria-label="`${item.name} ${item.host}:${item.port}`"
@@ -126,6 +130,7 @@
             :connection-id="item.active!.id"
             :databases="connectionDatabases[item.active!.id] || []"
             :expanded-categories="expandedCategories"
+            :expanded-databases="expandedDatabases"
             :active-databases="activeDatabases"
             :selected-database="selectedDatabase"
             :selected-table="selectedTable"
@@ -137,6 +142,7 @@
             @select-database="(db) => emit('selectDatabase', item.active!.id, db)"
             @dblclick-database="(db) => emit('dblclickDatabase', item.active!.id, db)"
             @show-database-menu="(e, db) => emit('showDatabaseMenu', e, item.active!.id, db)"
+            @toggle-database-expand="(db) => emit('toggleDatabaseExpand', item.active!.id, db)"
             @toggle-category="(db, cat) => emit('toggleCategory', item.active!.id, db, cat)"
             @select-table="(db, table) => emit('selectTable', item.active!.id, db, table)"
             @dblclick-table="(db, table) => emit('dblclickTable', item.active!.id, db, table)"
@@ -167,6 +173,7 @@ import type { DriverKind } from '@/stores/savedConnections'
 import type { ConnectionStatus } from '@/stores/connection'
 import type { SavedConnection } from '@/stores/savedConnections'
 import type { DatabaseObject } from '@/stores/dataBrowser'
+import { useListKeyboardNav } from '@/composables/useListKeyboardNav'
 
 interface TreeItem {
   type: 'saved' | 'active'
@@ -183,6 +190,7 @@ interface Props {
   currentConnection: ConnectionStatus | null
   expandedConnections: Set<string>
   expandedCategories: Set<string>
+  expandedDatabases: Set<string>
   activeDatabases: Set<string>
   selectedDatabase: string
   selectedTable: string
@@ -269,6 +277,7 @@ const emit = defineEmits<{
   selectDatabase: [connectionId: string, dbName: string]
   dblclickDatabase: [connectionId: string, dbName: string]
   showDatabaseMenu: [event: MouseEvent, connectionId: string, dbName: string]
+  toggleDatabaseExpand: [connectionId: string, dbName: string]
   toggleCategory: [connectionId: string, dbName: string, categoryType: string]
   selectTable: [connectionId: string, dbName: string, tableName: string]
   dblclickTable: [connectionId: string, dbName: string, tableName: string]
@@ -292,6 +301,20 @@ function getConnectionStatus(state: string): 'online' | 'offline' | 'reconnectin
   }
   return statusMap[state] || 'offline'
 }
+
+// 连接列表键盘导航：上下方向键切换连接焦点并滚动到可视区域
+const treeSectionRef = ref<HTMLElement | null>(null)
+const { handleKeydown: handleTreeKeydown } = useListKeyboardNav({
+  itemSelector: '.connection-item',
+  getItems: () => Array.from(
+    treeSectionRef.value?.querySelectorAll<HTMLElement>('.connection-item') ?? []
+  ),
+  onActivate: (_index, item) => {
+    if (item.dataset.connKind !== 'active') return
+    const entry = props.treeItems.find(t => t.active?.id === item.dataset.connId)
+    if (entry?.active) emit('selectConnection', entry.active)
+  },
+})
 </script>
 
 <style scoped>

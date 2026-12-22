@@ -1,5 +1,5 @@
 <template>
-  <div class="connection-databases" role="group">
+  <div ref="treeRef" class="connection-databases" role="group" @keydown="handleTreeKeydown">
     <div
       v-for="db in visibleDatabases"
       :key="db.name"
@@ -14,8 +14,10 @@
         class="database-header"
         role="treeitem"
         tabindex="0"
+        data-nav-kind="database"
+        :data-db="db.name"
         :aria-selected="selectedDatabase === `${connectionId}.${db.name}`"
-        :aria-expanded="activeDatabases.has(`${connectionId}.${db.name}`)"
+        :aria-expanded="isDbExpanded(db.name)"
         :aria-label="db.name"
         @click="emit('selectDatabase', db.name)"
         @keydown.enter.prevent="emit('selectDatabase', db.name)"
@@ -23,12 +25,21 @@
         @dblclick="emit('dblclickDatabase', db.name)"
         @contextmenu.prevent="emit('showDatabaseMenu', $event, db.name)"
       >
+        <span
+          v-if="isDbOpened(db.name) && !filtering"
+          class="expand-icon db-expand"
+          role="button"
+          :title="isDbExpanded(db.name) ? t('tree.collapseDatabase') : t('tree.expandDatabase')"
+          @click.stop="emit('toggleDatabaseExpand', db.name)"
+        >
+          <component :is="isDbExpanded(db.name) ? ChevronDown : ChevronRight" :size="12" />
+        </span>
         <Database class="database-icon" :size="14" />
         <span class="database-name">{{ db.name }}</span>
       </div>
 
-      <!-- 已打开的数据库显示 Tables/Views/Functions -->
-      <div v-if="isDbOpened(db.name)" class="object-categories">
+      <!-- 已打开的数据库显示 Tables/Views/Functions（折叠后仅保留库行） -->
+      <div v-if="isDbExpanded(db.name)" class="object-categories">
         <div
           v-for="category in visibleCategories"
           :key="category.type"
@@ -39,6 +50,7 @@
             class="category-header"
             role="treeitem"
             tabindex="0"
+            data-nav-kind="category"
             :aria-expanded="isCategoryExpanded(db.name, category.type)"
             :aria-label="category.label"
             @click="emit('toggleCategory', db.name, category.type)"
@@ -60,6 +72,9 @@
               class="object-item"
               role="treeitem"
               tabindex="0"
+              data-nav-kind="table"
+              :data-db="db.name"
+              :data-table="table.name"
               :aria-selected="selectedTable === `${connectionId}.${db.name}.${table.name}`"
               :class="{
                 active: selectedTable === `${connectionId}.${db.name}.${table.name}`,
@@ -87,6 +102,10 @@
               class="object-item"
               role="treeitem"
               tabindex="0"
+              data-nav-kind="object"
+              :data-db="db.name"
+              :data-object-type="category.objectType"
+              :data-object-name="object.name"
               :aria-label="object.name"
               :title="object.name"
               @click="emit('selectObject', db.name, object)"
@@ -114,11 +133,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { Table2, Database, LayoutGrid, Wrench, Cog, Zap, CalendarClock, ChevronDown, ChevronRight, Plus } from 'lucide-vue-next'
 import type { DatabaseObject } from '@/stores/dataBrowser'
 import type { DriverKind } from '@/stores/savedConnections'
 import { t } from '@/i18n'
+import { useListKeyboardNav } from '@/composables/useListKeyboardNav'
 
 /** 各驱动支持的对象分类：SQLite 无函数/存储过程/事件，PG 无事件，避免渲染恒为空的文件夹 */
 const CATEGORIES_BY_DRIVER: Record<DriverKind, readonly string[]> = {
@@ -131,6 +151,7 @@ interface Props {
   connectionId: string
   databases: DatabaseObject[]
   expandedCategories: Set<string>
+  expandedDatabases: Set<string>
   activeDatabases: Set<string>
   selectedDatabase: string
   selectedTable: string
@@ -161,6 +182,7 @@ const emit = defineEmits<{
   selectDatabase: [dbName: string]
   dblclickDatabase: [dbName: string]
   showDatabaseMenu: [event: MouseEvent, dbName: string]
+  toggleDatabaseExpand: [dbName: string]
   toggleCategory: [dbName: string, categoryType: string]
   selectTable: [dbName: string, tableName: string]
   dblclickTable: [dbName: string, tableName: string]
@@ -207,10 +229,41 @@ function isDbOpened(dbName: string): boolean {
   return props.activeDatabases.has(`${props.connectionId}.${dbName}`)
 }
 
+// 已打开的数据库还可折叠其下分类；过滤时强制展开以展示命中结果
+function isDbExpanded(dbName: string): boolean {
+  if (filtering.value) return true
+  const key = `${props.connectionId}.${dbName}`
+  return props.activeDatabases.has(key) && props.expandedDatabases.has(key)
+}
+
 function isCategoryExpanded(dbName: string, categoryType: string): boolean {
   if (filtering.value) return true
   return props.expandedCategories.has(`${props.connectionId}.${dbName}.${categoryType}`)
 }
+
+// 侧栏树键盘导航：上下方向键依次移动数据库 / 分类 / 表 / 对象
+const treeRef = ref<HTMLElement | null>(null)
+const { handleKeydown: handleTreeKeydown } = useListKeyboardNav({
+  itemSelector: '.database-header, .category-header, .object-item',
+  getItems: () => Array.from(
+    treeRef.value?.querySelectorAll<HTMLElement>('.database-header, .category-header, .object-item') ?? []
+  ),
+  onActivate: (_index, item) => {
+    const kind = item.dataset.navKind
+    const dbName = item.dataset.db
+    if (!dbName) return
+    if (kind === 'database') {
+      emit('selectDatabase', dbName)
+    } else if (kind === 'table' && item.dataset.table) {
+      emit('selectTable', dbName, item.dataset.table)
+    } else if (kind === 'object' && item.dataset.objectName) {
+      const object = (props.connectionDatabaseTables[dbName] || []).find(
+        o => o.name === item.dataset.objectName && o.object_type === item.dataset.objectType
+      )
+      if (object) emit('selectObject', dbName, object)
+    }
+  },
+})
 </script>
 
 <style scoped>
@@ -379,5 +432,14 @@ function isCategoryExpanded(dbName: string, categoryType: string): boolean {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.db-expand {
+  cursor: pointer;
+  margin-left: calc(var(--space-1) * -1);
+}
+
+.db-expand:hover {
+  color: var(--text-primary);
 }
 </style>

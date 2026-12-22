@@ -151,9 +151,14 @@
           <!-- 对象列表视图（常驻挂载 v-show：打开表/切视图再回来时保留滚动位置；数据由响应式 store 驱动，挂载期间同样保持更新） -->
           <div v-show="activeTab?.type === 'objects'" class="objects-view">
             <div class="objects-header">
-    <h3>{{ selectedDatabase ? selectedDatabase.split('.').pop() : t('layout.noDatabaseSelected') }}</h3>
+    <h3>{{ selectedDatabaseInfo.dbName || t('layout.noDatabaseSelected') }}</h3>
   </div>
-            <div class="objects-list" v-if="selectedDatabase">
+            <div
+              ref="objectsListRef"
+              class="objects-list"
+              v-if="selectedDatabase"
+              @keydown="handleObjectsListKeydown"
+            >
               <div class="objects-table">
                 <div class="objects-row objects-head">
                   <span class="col-name">{{ t('layout.tableNameColumn') }}</span>
@@ -264,6 +269,8 @@ import { useSavedConnectionsStore } from '@/stores/savedConnections'
 import type { DatabaseObject } from '@/stores/dataBrowser'
 import { nextSqlTabId, nextTabCounter, resolveTabConnectionId } from '@/utils/tabConnection'
 import { canAutoRunSql, resolveSqlTabTarget } from '@/utils/sqlTarget'
+import { useListKeyboardNav } from '@/composables/useListKeyboardNav'
+import { splitDatabaseKey } from '@/utils/databaseKey'
 
 // Tab 类型定义
 interface ObjectsTab {
@@ -372,13 +379,15 @@ const erTabs = computed(() => {
   return tabs.value.filter(t => t.type === 'er') as ErTab[]
 })
 
+// selectedDatabase 格式: "connectionId.dbName"；按键内自带的连接 id 取表，
+// 不能依赖 currentConnection（多连接同时展开时可能指向另一条连接）
+const selectedDatabaseInfo = computed(() => splitDatabaseKey(props.selectedDatabase))
+
 // 当前数据库的表对象（含自增值、修改时间、占用空间，供对象列表展示）
 const tableObjects = computed<DatabaseObject[]>(() => {
-  if (!props.currentConnection || !props.selectedDatabase) return []
-  // selectedDatabase 格式: "connectionId.dbName"
-  const dbName = props.selectedDatabase.split('.').pop()
-  if (!dbName) return []
-  const tables = props.connectionDatabaseTables[props.currentConnection.id]?.[dbName]
+  const { connectionId, dbName } = selectedDatabaseInfo.value
+  if (!connectionId || !dbName) return []
+  const tables = props.connectionDatabaseTables[connectionId]?.[dbName]
   if (!tables) return []
   // 只保留类型为 Table 的对象（视图没有这些统计信息）
   return tables.filter(obj => obj.object_type === 'Table')
@@ -442,14 +451,34 @@ function handleObjectsKeydown(event: KeyboardEvent) {
   selectionAnchor = selectedTableNames.value[0] ?? ''
 }
 
+// 对象列表键盘导航：上下方向键切换选中表并滚动到可视区域
+const objectsListRef = ref<HTMLElement | null>(null)
+const { handleKeydown: handleObjectsListKeydown } = useListKeyboardNav({
+  itemSelector: '.object-item',
+  getItems: () => Array.from(objectsListRef.value?.querySelectorAll<HTMLElement>('.object-item') ?? []),
+  getActiveIndex: () => {
+    const names = tableObjects.value.map(t => t.name)
+    const anchorIndex = names.indexOf(selectionAnchor)
+    if (anchorIndex !== -1) return anchorIndex
+    const firstSelected = selectedTableNames.value[0]
+    return firstSelected ? names.indexOf(firstSelected) : -1
+  },
+  onActivate: (index) => {
+    const table = tableObjects.value[index]
+    if (!table) return
+    selectedTableNames.value = [table.name]
+    selectionAnchor = table.name
+    emit('selectTable', table.name)
+  },
+})
+
 onMounted(() => document.addEventListener('keydown', handleObjectsKeydown))
 onUnmounted(() => document.removeEventListener('keydown', handleObjectsKeydown))
 
 // 对象列表中的表右键菜单，交由外层复用左侧连接树的表菜单
 function onObjectContextMenu(event: MouseEvent, tableName: string) {
-  if (!props.currentConnection || !props.selectedDatabase) return
-  const dbName = props.selectedDatabase.split('.').pop()
-  if (!dbName) return
+  const { connectionId, dbName } = selectedDatabaseInfo.value
+  if (!connectionId || !dbName) return
   // 右键未选中的行时改为单选，避免菜单里的单表操作误作用到其它选中的表
   if (!selectedTableNames.value.includes(tableName)) {
     selectedTableNames.value = [tableName]
@@ -458,7 +487,7 @@ function onObjectContextMenu(event: MouseEvent, tableName: string) {
   emit(
     'showTableMenu',
     event,
-    props.currentConnection.id,
+    connectionId,
     dbName,
     tableName,
     [...selectedTableNames.value]

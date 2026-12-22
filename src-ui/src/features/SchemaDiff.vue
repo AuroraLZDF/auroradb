@@ -138,7 +138,7 @@
           <Button size="xs" variant="text" @click="selectAllCommonTables(false)">{{ t('schemaDiff.selectNone') }}</Button>
         </div>
       </div>
-      <div class="selector-list">
+      <div ref="selectorListRef" class="selector-list" @keydown="handleSelectorListKeydown">
         <label
           v-for="table in filteredCommonTables"
           :key="table.name"
@@ -221,11 +221,13 @@
               {{ tab.label }} {{ tab.count }}
             </button>
           </div>
-          <div class="table-items">
+          <div ref="structureListRef" class="table-items" @keydown="handleStructureListKeydown">
             <div
               v-for="table in filteredTables"
               :key="table.name"
               class="table-item"
+              tabindex="0"
+              :data-table-name="table.name"
               :class="[table.change, { active: activeTable?.name === table.name }]"
               @click="selectedTableName = table.name"
             >
@@ -370,11 +372,13 @@
               {{ tab.label }} {{ tab.count }}
             </button>
           </div>
-          <div class="table-items">
+          <div ref="dataListRef" class="table-items" @keydown="handleDataListKeydown">
             <div
               v-for="table in filteredDataTables"
               :key="table.name"
               class="table-item"
+              tabindex="0"
+              :data-table-name="table.name"
               :class="{ active: activeDataTable?.name === table.name }"
               @click="selectedDataTableName = table.name"
             >
@@ -496,6 +500,7 @@ import { confirmDanger } from '@/composables/useConfirm'
 import { useToast } from '@/composables/useToast'
 import { capabilitiesOf } from '@/utils/driver'
 import { formatSql } from '@/utils/sql'
+import { useListKeyboardNav } from '@/composables/useListKeyboardNav'
 
 const props = withDefaults(defineProps<{
   connections: ConnectionStatus[]
@@ -550,6 +555,9 @@ const comparedEndpoint = ref<CompareEndpointSnapshot | null>(null)
 const filter = ref<DiffChange | 'all'>('all')
 const selectedTableName = ref('')
 const copiedKey = ref('')
+const structureListRef = ref<HTMLElement | null>(null)
+const dataListRef = ref<HTMLElement | null>(null)
+const selectorListRef = ref<HTMLElement | null>(null)
 
 /** 对比模式：structure=表结构，data=表数据 */
 type CompareMode = 'structure' | 'data'
@@ -1201,6 +1209,34 @@ const filteredDataTables = computed(() => {
 const activeDataTable = computed(() => {
   const tables = filteredDataTables.value
   return tables.find(t => t.name === selectedDataTableName.value) ?? tables[0] ?? null
+})
+
+// 表列表键盘导航：上下方向键切换当前表并滚动到可视区域
+const { handleKeydown: handleStructureListKeydown } = useListKeyboardNav({
+  itemSelector: '.table-item',
+  getItems: () => Array.from(structureListRef.value?.querySelectorAll<HTMLElement>('.table-item') ?? []),
+  getActiveIndex: () => filteredTables.value.findIndex(table => table.name === activeTable.value?.name),
+  onActivate: (index) => {
+    const table = filteredTables.value[index]
+    if (table) selectedTableName.value = table.name
+  },
+})
+
+const { handleKeydown: handleDataListKeydown } = useListKeyboardNav({
+  itemSelector: '.table-item',
+  getItems: () => Array.from(dataListRef.value?.querySelectorAll<HTMLElement>('.table-item') ?? []),
+  getActiveIndex: () => filteredDataTables.value.findIndex(table => table.name === activeDataTable.value?.name),
+  onActivate: (index) => {
+    const table = filteredDataTables.value[index]
+    if (table) selectedDataTableName.value = table.name
+  },
+})
+
+// 数据对比前的表选择清单：方向键在复选框间移动焦点（空格由原生复选框切换勾选）
+const { handleKeydown: handleSelectorListKeydown } = useListKeyboardNav({
+  itemSelector: '.selector-item',
+  getItems: () => Array.from(selectorListRef.value?.querySelectorAll<HTMLElement>('.selector-item') ?? []),
+  getFocusTarget: (item) => item.querySelector<HTMLElement>('input[type="checkbox"]'),
 })
 
 const dataStatements = computed(() => {

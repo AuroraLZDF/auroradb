@@ -55,6 +55,7 @@
           :tree-items="connectionTree"
           :current-connection="currentConnection"
           :expanded-connections="expandedConnections"
+          :expanded-databases="expandedDatabases"
           :expanded-categories="expandedCategories"
           :active-databases="activeDatabases"
           :selected-database="selectedDatabase"
@@ -71,6 +72,7 @@
           @select-database="selectDatabase"
           @dblclick-database="handleDatabaseDblClick"
           @show-database-menu="showDatabaseContextMenu"
+          @toggle-database-expand="toggleDatabaseExpand"
           @toggle-category="toggleCategory"
           @select-table="selectTable"
           @dblclick-table="openTable"
@@ -324,6 +326,7 @@ import HistoryDialog from '@/components/HistoryDialog.vue'
 import type { QueryHistoryEntry } from '@/stores/queryLibrary'
 import ImportProgressDialog from '@/components/ImportProgressDialog.vue'
 import { FeatureUi } from '@/utils/features'
+import { splitDatabaseKey } from '@/utils/databaseKey'
 import { useCommandRegistryStore } from '@/stores/commandRegistry'
 import { useToast } from '@/composables/useToast'
 import { confirmDanger } from '@/composables/useConfirm'
@@ -1013,17 +1016,27 @@ async function loadConnectionDatabases(connectionId: string, force = false): Pro
   }
 }
 
-// 双击打开数据库（展开并选中）
+// 双击/右键打开数据库（展开并选中）：始终同步选中态、切到所属连接并确保表列表已加载
 async function openDatabase(connectionId: string, dbName: string) {
   const key = `${connectionId}.${dbName}`
+  activeDatabases.add(key)
+  expandedDatabases.add(key)
   // 设置selectedDatabase，让中间panel显示表列表
   selectedDatabase.value = key
-  // 选中数据库（显示信息）
-  selectDatabase(connectionId, dbName)
-  // 展开数据库
-  if (!expandedDatabases.has(key)) {
+  // 选中的库可能来自另一条已打开连接，切换当前连接保证后续查询/状态栏一致
+  const conn = store.activeConnections.find(c => c.id === connectionId)
+  if (conn) await switchToConnection(conn)
+  // 选中数据库（显示信息并加载该库表列表）
+  await selectDatabase(connectionId, dbName)
+}
+
+// 折叠/展开已打开的数据库分类树（不关闭数据库，仅收起侧栏子分类）
+function toggleDatabaseExpand(connectionId: string, dbName: string) {
+  const key = `${connectionId}.${dbName}`
+  if (expandedDatabases.has(key)) {
+    expandedDatabases.delete(key)
+  } else {
     expandedDatabases.add(key)
-    await loadDatabaseTables(connectionId, dbName)
   }
 }
 
@@ -1060,18 +1073,14 @@ function toggleCategory(connectionId: string, dbName: string, categoryType: stri
   }
 }
 
-// 处理数据库双击：未打开则打开，已打开则不做处理
+// 处理数据库双击：始终重新选中并确保表列表已加载（已打开的库双击也应能切回中间面板）
 async function handleDatabaseDblClick(connectionId: string, dbName: string) {
-  const key = `${connectionId}.${dbName}`
-  if (!activeDatabases.has(key)) {
-    // 未打开，执行打开操作
-    activeDatabases.add(key)
-    // 同时选中该数据库
-    selectedDatabase.value = key
-    // 加载表列表
-    await loadDatabaseTables(connectionId, dbName)
-  }
+  await openDatabase(connectionId, dbName)
 }
+
+const pendingDatabaseTableLoads = new Map<string, Promise<void>>()
+// 表列表请求代次：强制刷新后，较早发出的慢请求不得覆盖新结果
+const databaseTableLoadSeq = new Map<string, number>()
 
 // 加载数据库表列表
 async function loadDatabaseTables(connectionId: string, dbName: string, force = false) {
@@ -1080,14 +1089,35 @@ async function loadDatabaseTables(connectionId: string, dbName: string, force = 
   }
   if (!force && connectionDatabaseTables[connectionId][dbName]) return // 已加载
 
-  try {
-    const result = await browserStore.loadObjectTree(connectionId, dbName)
-    connectionDatabaseTables[connectionId][dbName] = result
-  } catch (e) {
-    // 库打不开时（无权限、库已被删除等）必须可见，否则树里只会显示空分类
-    console.error('Failed to load tables:', e)
-    showError(`加载数据库 ${dbName} 失败：${e}`)
+  const key = `${connectionId}.${dbName}`
+  if (!force) {
+    const pending = pendingDatabaseTableLoads.get(key)
+    if (pending) return pending
   }
+
+  const seq = (databaseTableLoadSeq.get(key) ?? 0) + 1
+  databaseTableLoadSeq.set(key, seq)
+  const task = (async () => {
+    try {
+      const result = await browserStore.loadObjectTree(connectionId, dbName)
+      if (databaseTableLoadSeq.get(key) !== seq) return
+      if (!connectionDatabaseTables[connectionId]) {
+        connectionDatabaseTables[connectionId] = {}
+      }
+      connectionDatabaseTables[connectionId][dbName] = result
+    } catch (e) {
+      // 库打不开时（无权限、库已被删除等）必须可见，否则树里只会显示空分类
+      console.error('Failed to load tables:', e)
+      showError(`加载数据库 ${dbName} 失败：${e}`)
+    }
+  })()
+  pendingDatabaseTableLoads.set(key, task)
+  void task.finally(() => {
+    if (pendingDatabaseTableLoads.get(key) === task) {
+      pendingDatabaseTableLoads.delete(key)
+    }
+  })
+  await task
 }
 
 // 单击选中连接 - 显示连接信息
@@ -1101,9 +1131,8 @@ function selectConnection(conn: { id: string; name: string; host: string; port: 
   }
 }
 
-// 单击选中数据库 - 显示数据库信息
+// 单击选中数据库 - 显示数据库信息；已打开的数据库同时切换中间面板表列表
 async function selectDatabase(connectionId: string, dbName: string) {
-  // 只显示数据库信息，不设置selectedDatabase（避免中间panel显示表列表）
   selectedInfoType.value = 'database'
   selectedInfoData.value = {
     connectionId,
@@ -1111,13 +1140,22 @@ async function selectDatabase(connectionId: string, dbName: string) {
   }
   // 确保信息面板打开（同 selectConnection：窄屏不自动展开）
   if (isDesktop.value) infoPanelOpen.value = true
+
+  const key = `${connectionId}.${dbName}`
+  if (activeDatabases.has(key)) {
+    // 已打开的数据库：单击即切到中间面板并显示该库表列表
+    const conn = store.activeConnections.find(c => c.id === connectionId)
+    if (conn && currentConnection.value?.id !== connectionId) {
+      await switchToConnection(conn)
+    }
+    selectedDatabase.value = key
+  }
+
   // 更新当前数据库，供 SQL 编辑器使用
   browserStore.currentDatabase = dbName
   
-  // 确保侧边栏表列表已加载
-  if (!connectionDatabaseTables[connectionId]?.[dbName]) {
-    await loadDatabaseTables(connectionId, dbName)
-  }
+  // 确保侧边栏表列表已加载（已缓存时 loadDatabaseTables 会立即返回）
+  await loadDatabaseTables(connectionId, dbName)
 }
 
 // 单击选中表 - 显示表结构
@@ -1299,24 +1337,17 @@ function openNewConsoleTab() {
 
 // 从对象列表单击选择表
 function onSelectTableFromObjects(tableName: string) {
-  if (!currentConnection.value || !selectedDatabase.value) return
-  // selectedDatabase 格式: "connectionId.dbName"
-  const dbName = selectedDatabase.value.split('.').pop()
-  if (!dbName) return
-  selectTable(currentConnection.value.id, dbName, tableName)
+  // selectedDatabase 格式: "connectionId.dbName"，连接 id 以键内为准
+  const { connectionId, dbName } = splitDatabaseKey(selectedDatabase.value)
+  if (!connectionId || !dbName) return
+  selectTable(connectionId, dbName, tableName)
 }
 
 // 从对象列表双击打开表
 function onOpenTableFromObjects(tableName: string) {
-  if (!currentConnection.value || !selectedDatabase.value) return
-  // selectedDatabase 格式: "connectionId.dbName"
-  const dbName = selectedDatabase.value.split('.').pop()
-  if (!dbName) return
-  mainContentRef.value?.openTable(
-    currentConnection.value.id,
-    dbName,
-    tableName
-  )
+  const { connectionId, dbName } = splitDatabaseKey(selectedDatabase.value)
+  if (!connectionId || !dbName) return
+  mainContentRef.value?.openTable(connectionId, dbName, tableName)
 }
 
 // 显示表右键菜单
@@ -1523,16 +1554,8 @@ async function handleDatabaseMenu(action: string) {
 
   switch (action) {
     case 'open':
-      // 打开数据库（加入活跃列表并展开）
-      {
-        const key = `${connectionId}.${database}`
-        activeDatabases.add(key)
-        expandedDatabases.add(key)
-        // 同时选中该数据库
-        selectedDatabase.value = key
-        // 加载表列表
-        await loadDatabaseTables(connectionId, database)
-      }
+      // 打开数据库（加入活跃列表并展开、选中并加载表列表）
+      await openDatabase(connectionId, database)
       break
     case 'close':
       // 关闭数据库（从活跃列表移除）
