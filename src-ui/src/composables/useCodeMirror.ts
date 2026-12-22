@@ -10,7 +10,9 @@ import {
   highlightSpecialChars,
   Decoration,
   placeholder,
+  ViewPlugin,
   type DecorationSet,
+  type ViewUpdate,
 } from '@codemirror/view'
 import { EditorState, StateEffect, StateField, Compartment, type Extension } from '@codemirror/state'
 import {
@@ -63,6 +65,39 @@ const errorLineField = StateField.define<DecorationSet>({
   },
   provide: field => EditorView.decorations.from(field),
 })
+
+/** WebKitGTK 选区兜底：主选区延伸到文档末尾且文档不以换行结尾时，
+ *  drawSelection 画在最底部（zIndex=-1 选区层）的末行 rect 在 Tauri 的
+ *  WebKitGTK 合成路径下可能不被绘制，导致末行看不到选区高亮。
+ *  用内容内 mark 装饰补一层末行高亮兜底（与 cm-errorLine 同机制，绘制可靠）。 */
+const selectionTailPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet
+
+    constructor(view: EditorView) {
+      this.decorations = buildSelectionTail(view)
+    }
+
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.selectionSet) {
+        this.decorations = buildSelectionTail(update.view)
+      }
+    }
+  },
+  { decorations: plugin => plugin.decorations }
+)
+
+function buildSelectionTail(view: EditorView): DecorationSet {
+  const { state } = view
+  const main = state.selection.main
+  if (main.empty || main.to !== state.doc.length) return Decoration.none
+  const last = state.doc.line(state.doc.lines)
+  // 文档以换行结尾时末行为空行，其选区由选区层的中间分段覆盖，无需兜底
+  if (last.from === last.to) return Decoration.none
+  return Decoration.set([
+    Decoration.mark({ class: 'cm-selectionTail' }).range(last.from, last.to),
+  ])
+}
 
 /** 语法高亮配色：使用主题 CSS 变量，亮暗主题自动适配 */
 const sqlHighlightStyle = HighlightStyle.define([
@@ -147,7 +182,7 @@ function editorTheme(): Extension {
         outline: 'none',
       },
       '&.cm-focused .cm-selectionBackground, ::selection': {
-        backgroundColor: 'var(--selected-fill))',
+        backgroundColor: 'var(--selected-fill)',
       },
       '.cm-scroller': {
         overflow: 'auto',
@@ -175,7 +210,10 @@ function editorTheme(): Extension {
         color: 'var(--text-primary)',
       },
       '.cm-selectionMatch': {
-        backgroundColor: 'var(--selected-fill))',
+        backgroundColor: 'var(--selected-fill)',
+      },
+      '.cm-selectionTail': {
+        backgroundColor: 'var(--selected-fill)',
       },
       '.cm-tooltip.cm-tooltip-autocomplete > ul': {
         fontFamily: "'Consolas', 'Monaco', 'Courier New', monospace",
@@ -223,6 +261,7 @@ export function createSqlEditor(options: CreateSqlEditorOptions): SqlEditorApi {
       highlightSpecialChars(),
       history(),
       drawSelection(),
+      selectionTailPlugin,
       dropCursor(),
       rectangularSelection(),
       crosshairCursor(),
