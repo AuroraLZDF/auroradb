@@ -112,7 +112,8 @@ pub fn ai_save_config(
 }
 
 /// AI 对话补全（V3-2.2 NL2SQL）：POST {base_url}/chat/completions，
-/// 非流式返回 choices[0].message.content；system 由前端按方言组装。
+/// 优先按非流式解析 choices[0].message.content；端点无视 stream:false
+/// 强制返回 SSE 时降级按事件流拼接 delta.content；system 由前端按方言组装。
 #[tauri::command]
 pub async fn ai_chat(
     app: tauri::AppHandle,
@@ -135,9 +136,15 @@ pub async fn ai_chat(
         "model": config.model,
         "messages": messages,
         "temperature": 0.2,
+        // 部分本地 OpenAI 兼容网关默认流式返回，显式关闭避免 SSE 无法按 JSON 解析
+        "stream": false,
     });
+    // 桥接网关常设置较短的 Keep-Alive 超时（如 5s），池内空闲连接会被服务端
+    // 静默关闭，复用死连接会导致读响应中断并被 reqwest 误报为
+    // "error decoding response body"；AI 调用低频，禁用池化每次新建连接
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(120))
+        .pool_max_idle_per_host(0)
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
@@ -146,7 +153,7 @@ pub async fn ai_chat(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("请求失败：{e}"))?;
+        .map_err(|e| format!("请求失败：{}", error_chain(&e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -165,16 +172,27 @@ pub async fn ai_chat(
     struct ChatMessage {
         content: Option<String>,
     }
-    let parsed: ChatResp = resp
-        .json()
+    // 先取原始文本再解析：优先按整体 JSON 解析；若端点无视 stream:false 强制
+    // 返回 SSE 流，则降级按事件流拼接，解析失败时携带响应片段便于定位
+    let raw = resp
+        .text()
         .await
-        .map_err(|e| format!("响应解析失败（确认是 OpenAI 兼容端点）：{e}"))?;
-    parsed
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.message.content)
+        .map_err(|e| format!("响应读取失败（连接可能被端点中断）：{e}"))?;
+    let content = match serde_json::from_str::<ChatResp>(&raw) {
+        Ok(parsed) => parsed.choices.into_iter().next().and_then(|c| c.message.content),
+        Err(parse_err) => {
+            if !raw.lines().any(|l| l.trim_start().starts_with("data:")) {
+                let brief: String = raw.chars().take(300).collect();
+                return Err(format!(
+                    "响应解析失败（确认是 OpenAI 兼容端点）：{parse_err}；原始响应片段：{brief}"
+                ));
+            }
+            Some(parse_sse_content(&raw).ok_or_else(|| "端点返回了空流式响应".to_string())?)
+        }
+    };
+    content
         .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
         .ok_or_else(|| "端点返回了空响应".to_string())
 }
 
@@ -185,6 +203,87 @@ fn normalize_base_url(base_url: &str) -> String {
         .trim_end_matches('/')
         .trim_end_matches("/chat/completions")
         .to_string()
+}
+
+/// 展开错误原因链：reqwest 的 Display 只含最外层描述，
+/// 连接被拒/超时/中断等根因在 source 链里，需逐级展开才能定位
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        msg.push_str(&format!("（原因：{cause}）"));
+        source = cause.source();
+    }
+    msg
+}
+
+/// 解析 SSE 事件流：逐行取 `data:` 负载，拼接 `choices[0].delta.content`
+/// （兼容部分网关在流事件里回传完整 `message.content`），遇到 `[DONE]` 结束。
+fn parse_sse_content(raw: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct StreamResp {
+        choices: Option<Vec<StreamChoice>>,
+    }
+    #[derive(Deserialize)]
+    struct StreamChoice {
+        delta: Option<StreamDelta>,
+        message: Option<StreamDelta>,
+    }
+    #[derive(Deserialize)]
+    struct StreamDelta {
+        content: Option<String>,
+    }
+    let mut text = String::new();
+    for line in raw.lines() {
+        let Some(payload) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload == "[DONE]" {
+            break;
+        }
+        if payload.is_empty() {
+            continue;
+        }
+        if let Ok(resp) = serde_json::from_str::<StreamResp>(payload) {
+            if let Some(choice) = resp.choices.and_then(|c| c.into_iter().next()) {
+                let delta = choice.delta.or(choice.message);
+                if let Some(content) = delta.and_then(|d| d.content) {
+                    text.push_str(&content);
+                }
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sse_content;
+
+    #[test]
+    fn sse_delta_content_concatenates_until_done() {
+        let raw = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"SELECT\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" 1;\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert_eq!(parse_sse_content(raw).as_deref(), Some("SELECT 1;"));
+    }
+
+    #[test]
+    fn sse_message_content_fallback() {
+        let raw = "data: {\"choices\":[{\"message\":{\"content\":\"SELECT 1;\"}}]}\n\ndata: [DONE]\n";
+        assert_eq!(parse_sse_content(raw).as_deref(), Some("SELECT 1;"));
+    }
+
+    #[test]
+    fn sse_without_content_returns_none() {
+        let raw = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n";
+        assert_eq!(parse_sse_content(raw), None);
+        assert_eq!(parse_sse_content("event: ping\n\n"), None);
+    }
 }
 
 /// 连通性测试：POST {base_url}/chat/completions 发送 1 条 ping 消息。
@@ -225,7 +324,7 @@ pub async fn ai_test_connection(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("请求失败：{e}"))?;
+        .map_err(|e| format!("请求失败：{}", error_chain(&e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
